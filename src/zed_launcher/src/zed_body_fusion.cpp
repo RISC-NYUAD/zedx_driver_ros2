@@ -287,11 +287,16 @@ ZedBodyFusionNode::ZedBodyFusionNode(const rclcpp::NodeOptions &options,
   static_tf_broadcaster_ =
       std::make_unique<tf2_ros::StaticTransformBroadcaster>(this);
 
-  RCLCPP_INFO(get_logger(), "Loading ZED Fusion configuration: %s",
-              fusion_config_path_.c_str());
-  fusion_configs_ = sl::readFusionConfigurationFile(
-      fusion_config_path_, kRosCoordinateSystem, kRosUnits);
-  selectConfiguredFusionConfigurations();
+  resolveCameraSerials();
+  if (fusion_config_path_.empty()) {
+    buildUncalibratedFusionConfigurations();
+  } else {
+    RCLCPP_INFO(get_logger(), "Loading ZED Fusion configuration: %s",
+                fusion_config_path_.c_str());
+    fusion_configs_ = sl::readFusionConfigurationFile(
+        fusion_config_path_, kRosCoordinateSystem, kRosUnits);
+    selectConfiguredFusionConfigurations();
+  }
   validateFusionConfigurations();
 
   configureRuntimeParameters();
@@ -365,10 +370,13 @@ void ZedBodyFusionNode::loadParameters() {
     if (name.empty()) {
       throw std::runtime_error("camera_names entries must be non-empty");
     }
-    if (serial <= 0 || serial > static_cast<int64_t>(
-                                    std::numeric_limits<unsigned int>::max())) {
+    // 0 stands for "the one camera plugged in"; resolveCameraSerials() checks
+    // that it is used that way and replaces it with the real serial.
+    if (serial < 0 || serial > static_cast<int64_t>(
+                                   std::numeric_limits<unsigned int>::max())) {
       throw std::runtime_error(
-          "camera_serials entries must be positive valid ZED serials");
+          "camera_serials entries must be valid ZED serials, or 0 for the "
+          "only connected camera");
     }
     if (port <= 0 || port > 65534 || port % 2 != 0) {
       throw std::runtime_error(
@@ -454,8 +462,10 @@ void ZedBodyFusionNode::loadParameters() {
       declare_parameter<bool>("allow_reduced_precision_inference", false);
   sdk_verbose_ = declare_parameter<int>("sdk_verbose", 1);
 
-  if (fusion_config_path_.empty()) {
-    throw std::runtime_error("fusion_config_path is required");
+  if (fusion_config_path_.empty() && camera_specs_.size() != 1) {
+    throw std::runtime_error(
+        "fusion_config_path is required with more than one camera: the "
+        "calibration file holds the cameras' poses relative to each other");
   }
   if (!std::isfinite(fusion_publish_rate_hz_) ||
       fusion_publish_rate_hz_ <= 0.0) {
@@ -569,6 +579,61 @@ void ZedBodyFusionNode::normalizeMode() {
     throw std::runtime_error(
         "stream_address is required when input_mode:=stream");
   }
+}
+
+void ZedBodyFusionNode::resolveCameraSerials() {
+  const bool any_unset = std::any_of(
+      camera_specs_.begin(), camera_specs_.end(),
+      [](const CameraSpec &spec) { return spec.serial_number == 0; });
+  if (!any_unset) {
+    return;
+  }
+  if (camera_specs_.size() != 1 || input_mode_ != "live") {
+    throw std::runtime_error(
+        "camera_serials may be 0 only for a single camera with "
+        "input_mode:=live");
+  }
+
+  const auto devices = sl::Camera::getDeviceList();
+  if (devices.empty()) {
+    throw std::runtime_error(
+        "camera_serials is 0 and no ZED camera is connected");
+  }
+  if (devices.size() > 1) {
+    std::string serials;
+    for (const auto &device : devices) {
+      serials += (serials.empty() ? "" : ", ") +
+                 std::to_string(device.serial_number);
+    }
+    throw std::runtime_error(
+        "camera_serials is 0 but several ZED cameras are connected (" +
+        serials + "); pass camera_serials:=\"[<serial>]\"");
+  }
+  camera_specs_.front().serial_number = devices.front().serial_number;
+  RCLCPP_INFO(get_logger(), "Using the connected ZED camera, serial %u",
+              camera_specs_.front().serial_number);
+}
+
+void ZedBodyFusionNode::buildUncalibratedFusionConfigurations() {
+  // Without a calibration file the single camera is the Fusion origin:
+  // publish_frame_id sits at its left lens, levelled by the camera's IMU
+  // (override_gravity false), with x along the camera's heading. Where that
+  // is in the room has to come from outside, for example from a tracked
+  // pose of the camera.
+  fusion_configs_.clear();
+  for (const auto &spec : camera_specs_) {
+    sl::FusionConfiguration config;
+    config.serial_number = static_cast<int>(spec.serial_number);
+    config.input_type.setFromSerialNumber(spec.serial_number);
+    config.communication_parameters.setForSharedMemory();
+    config.pose.setIdentity();
+    config.override_gravity = false;
+    fusion_configs_.push_back(config);
+  }
+  RCLCPP_INFO(get_logger(),
+              "No Fusion calibration file: camera serial %u is the origin "
+              "of %s",
+              camera_specs_.front().serial_number, publish_frame_id_.c_str());
 }
 
 void ZedBodyFusionNode::selectConfiguredFusionConfigurations() {

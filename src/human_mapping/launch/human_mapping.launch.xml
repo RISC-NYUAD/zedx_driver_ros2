@@ -1,8 +1,12 @@
 <launch>
   <arg name="input_skeleton_topic" default="/zed_fusion/body_trk/skeletons"/>
   <arg name="publish_rate_hz" default="60.0"/>
-  <arg name="joint_command_topic" default="/human/joint_commands"/>
+  <arg name="joint_command_topic" default="/human/upper_body_targets"/>
+  <arg name="pose_topic" default="/human/pose"/>
   <arg name="body_collider_topic" default="/human/body_colliders"/>
+  <!-- false leaves collider_topic to another publisher, such as a simulation.
+       human_mapping_node still publishes body_collider_topic. -->
+  <arg name="publish_colliders" default="true"/>
   <arg name="collider_topic" default="/human/colliders"/>
   <arg name="enable_hand_mapping" default="false"/>
   <arg name="hand_finger_angles_topic" default="/hand_finger_angles"/>
@@ -20,6 +24,7 @@
     <param name="input_skeleton_topic" value="$(var input_skeleton_topic)"/>
     <param name="publish_rate_hz" value="$(var publish_rate_hz)"/>
     <param name="joint_command_topic" value="$(var joint_command_topic)"/>
+    <param name="pose_topic" value="$(var pose_topic)"/>
     <param name="collider_topic" value="$(var body_collider_topic)"/>
   </node>
 
@@ -32,24 +37,26 @@
     </node>
   </group>
 
-  <node pkg="human_mapping" exec="human_collider_merge_node" name="human_collider_merge_node" output="screen">
-    <param from="$(var config)"/>
-    <param name="body_collider_topic" value="$(var body_collider_topic)"/>
-    <param name="hand_collider_topic" value="$(var hand_collider_topic)"/>
-    <param name="output_collider_topic" value="$(var collider_topic)"/>
-    <param name="include_hand_colliders" value="$(var enable_hand_mapping)"/>
-    <param name="publish_rate_hz" value="$(var publish_rate_hz)"/>
-  </node>
-
-  <group if="$(var publish_collider_markers)">
-    <node pkg="human_mapping" exec="human_collider_viz_node" name="human_collider_viz_node" output="screen">
+  <group if="$(var publish_colliders)">
+    <node pkg="human_mapping" exec="human_collider_merge_node" name="human_collider_merge_node" output="screen">
       <param from="$(var config)"/>
-      <param name="input_collider_topic" value="$(var collider_topic)"/>
-      <param name="collider_markers_topic" value="$(var collider_markers_topic)"/>
-      <param name="collider_marker_rate" value="$(var collider_marker_rate)"/>
-      <param name="collision_geometry" value="$(var collision_geometry)"/>
-      <param name="sphere_interpolation_level" value="$(var sphere_interpolation_level)"/>
-      <param name="sphere_radius_gain" value="$(var sphere_radius_gain)"/>
+      <param name="body_collider_topic" value="$(var body_collider_topic)"/>
+      <param name="hand_collider_topic" value="$(var hand_collider_topic)"/>
+      <param name="output_collider_topic" value="$(var collider_topic)"/>
+      <param name="include_hand_colliders" value="$(var enable_hand_mapping)"/>
+      <param name="publish_rate_hz" value="$(var publish_rate_hz)"/>
     </node>
+
+    <group if="$(var publish_collider_markers)">
+      <node pkg="human_mapping" exec="human_collider_viz_node" name="human_collider_viz_node" output="screen">
+        <param from="$(var config)"/>
+        <param name="input_collider_topic" value="$(var collider_topic)"/>
+        <param name="collider_markers_topic" value="$(var collider_markers_topic)"/>
+        <param name="collider_marker_rate" value="$(var collider_marker_rate)"/>
+        <param name="collision_geometry" value="$(var collision_geometry)"/>
+        <param name="sphere_interpolation_level" value="$(var sphere_interpolation_level)"/>
+        <param name="sphere_radius_gain" value="$(var sphere_radius_gain)"/>
+      </node>
+    </group>
   </group>
 </launch>

@@ -34,6 +34,18 @@ constexpr double kMinShoulderYawFlex = 20.0 * kPi / 180.0;
 constexpr double kMaxShoulderYawFlex = 160.0 * kPi / 180.0;
 constexpr double kOverheadSingularity = 15.0 * kPi / 180.0;
 constexpr double kShoulderEulerMinCondition = 0.1;
+// A raised arm this close to the shoulder line has no measurable shoulder
+// pitch: the pitch is the direction of what is left of the upper arm after
+// its sideways part is taken out, a few centimetres of keypoint noise.
+constexpr double kSidewaysArmSingularity = 20.0 * kPi / 180.0;
+// Middle of the shoulder pitch range that is reported, see shoulderPitch.
+constexpr double kShoulderPitchCentre = 30.0 * kPi / 180.0;
+// Hips are about 0.2 m apart (0.13 m on a G1-shaped simulated human) and
+// shoulders 0.35 m. With centimetres of keypoint noise, a horizontal
+// projection shorter than this gives a heading that is wrong by tens of
+// degrees: the line is nearly vertical, or a person seen side-on has both
+// points detected in almost the same place.
+constexpr double kMinHeadingBaselineM = 0.08;
 
 bool validPoint(const Vec3 &p) {
   return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) &&
@@ -154,6 +166,31 @@ std::optional<double> shoulderYaw(const TorsoFrame &frame,
                     dot(*zero_bend_n, *actual_bend_n));
 }
 
+// Shoulder pitch in (-150, 210] deg, positive forward. The cut lies behind
+// and above the shoulder, where neither a human arm nor the G1 arm goes. At
+// +-180 deg it would lie straight overhead, and noise on a raised arm would
+// flip the target between the two ends of the joint range.
+double shoulderPitch(double forward, double down) {
+  return kShoulderPitchCentre +
+         wrapAngle(std::atan2(forward, down) - kShoulderPitchCentre);
+}
+
+// Heading of a body whose left-to-right line runs between the two points.
+std::optional<double> lineHeadingYaw(const std::optional<Vec3> &left,
+                                     const std::optional<Vec3> &right) {
+  if (!validPoint(left) || !validPoint(right)) {
+    return std::nullopt;
+  }
+  // up x right has no vertical component, so it is already the horizontal
+  // forward direction.
+  const Vec3 forward = cross(Vec3{0.0, 0.0, 1.0}, *right - *left);
+  const double length = norm(forward);
+  if (!std::isfinite(length) || length < kMinHeadingBaselineM) {
+    return std::nullopt;
+  }
+  return std::atan2(forward.y, forward.x);
+}
+
 std::array<double, kNumJoints> vectorToArray(const std::vector<double> &values,
                                              const std::string &name) {
   if (values.size() != kNumJoints) {
@@ -213,7 +250,9 @@ bool bodyFormatSupportsCapsules(int body_format) {
 }
 
 bool bodyFormatSupportsJointAngles(int body_format) {
-  return decodeBodyFormat(body_format) == SkeletonBodyFormat::Body38;
+  // estimateJointAngles reads only the pelvis, hips, shoulders, elbows and
+  // wrists, which canonicalBodyPoints fills for every supported format.
+  return decodeBodyFormat(body_format) != SkeletonBodyFormat::Unsupported;
 }
 
 BodyTrackingQuality bodyTrackingQuality(const Object &obj) {
@@ -228,6 +267,93 @@ BodyTrackingQuality bodyTrackingQuality(const Object &obj) {
     return BodyTrackingQuality::Predicted;
   }
   return BodyTrackingQuality::Invalid;
+}
+
+StickyBodySelector::StickyBodySelector(double switch_margin, int switch_frames)
+    : switch_margin_(switch_margin), switch_frames_(switch_frames) {
+  if (!std::isfinite(switch_margin_) || switch_margin_ < 0.0) {
+    throw std::invalid_argument(
+        "Body selection switch margin must be finite and non-negative");
+  }
+  if (switch_frames_ < 1) {
+    throw std::invalid_argument(
+        "Body selection switch frames must be at least 1");
+  }
+}
+
+int StickyBodySelector::select(const std::vector<BodyCandidate> &candidates) {
+  if (candidates.empty()) {
+    clearChallenger();
+    return -1;
+  }
+
+  // The first of equally confident bodies wins, as it did before selection
+  // became sticky.
+  auto best_excluding = [&](int excluded) {
+    int best = -1;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+      const int index = static_cast<int>(i);
+      if (index == excluded) {
+        continue;
+      }
+      if (best < 0 || candidates[i].confidence > candidates[best].confidence) {
+        best = index;
+      }
+    }
+    return best;
+  };
+  auto hold = [&](int index) {
+    const int label_id = candidates[index].label_id;
+    current_id_ = label_id >= 0 ? std::optional<int>(label_id) : std::nullopt;
+    clearChallenger();
+    return index;
+  };
+
+  int current = -1;
+  if (current_id_) {
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+      if (candidates[i].label_id == *current_id_) {
+        current = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+  if (current < 0) {
+    return hold(best_excluding(-1));
+  }
+
+  const int challenger = best_excluding(current);
+  if (challenger < 0 || candidates[challenger].confidence <
+                            candidates[current].confidence + switch_margin_) {
+    clearChallenger();
+    return current;
+  }
+
+  const int challenger_id = candidates[challenger].label_id;
+  if (challenger_id_ && *challenger_id_ == challenger_id) {
+    ++challenger_frames_;
+  } else {
+    challenger_id_ = challenger_id;
+    challenger_frames_ = 1;
+  }
+  if (challenger_frames_ >= switch_frames_) {
+    return hold(challenger);
+  }
+  return current;
+}
+
+void StickyBodySelector::reset() {
+  current_id_.reset();
+  clearChallenger();
+}
+
+const std::optional<int> &StickyBodySelector::currentId() const {
+  return current_id_;
+}
+
+void StickyBodySelector::clearChallenger() {
+  challenger_id_.reset();
+  challenger_frames_ = 0;
 }
 
 BodyPoints canonicalBodyPoints(const Object &obj) {
@@ -366,20 +492,25 @@ JointAngles estimateJointAngles(const BodyPoints &points) {
 
     const Vec3 shoulder = *points[shoulder_idx];
     const Vec3 upper = *points[elbow_idx] - shoulder;
-    if (!normalize(upper)) {
+    const auto upper_n = normalize(upper);
+    if (!upper_n) {
       return;
     }
 
-    const Vec3 upper_t = transposeMultiply(*torso_frame, upper);
+    const Vec3 upper_t = transposeMultiply(*torso_frame, *upper_n);
     const std::size_t pitch_idx =
         jointIndex(is_left ? JointIndex::LeftShoulderPitch
                            : JointIndex::RightShoulderPitch);
     const std::size_t roll_idx = jointIndex(
         is_left ? JointIndex::LeftShoulderRoll : JointIndex::RightShoulderRoll);
-    set(pitch_idx, std::atan2(upper_t.y, -upper_t.z));
-    const double roll_denominator = std::hypot(upper_t.y, upper_t.z);
-    set(roll_idx, is_left ? std::atan2(-upper_t.x, roll_denominator)
-                          : std::atan2(upper_t.x, roll_denominator));
+    const double pitch_plane_norm = std::hypot(upper_t.y, upper_t.z);
+    set(roll_idx, is_left ? std::atan2(-upper_t.x, pitch_plane_norm)
+                          : std::atan2(upper_t.x, pitch_plane_norm));
+    // Roll alone carries an arm raised sideways. The pitch is left out there,
+    // so its last value is held.
+    if (pitch_plane_norm >= std::sin(kSidewaysArmSingularity)) {
+      set(pitch_idx, shoulderPitch(upper_t.y, -upper_t.z));
+    }
 
     if (!validPoint(points[wrist_idx])) {
       return;
@@ -402,6 +533,84 @@ JointAngles estimateJointAngles(const BodyPoints &points) {
   estimate_arm(kLeftShoulder, kLeftElbow, kLeftWrist, true);
   estimate_arm(kRightShoulder, kRightElbow, kRightWrist, false);
   return result;
+}
+
+std::optional<double> estimateHeadingYaw(const BodyPoints &points) {
+  if (validPoint(points[kLeftHip]) && validPoint(points[kRightHip])) {
+    return lineHeadingYaw(points[kLeftHip], points[kRightHip]);
+  }
+  return lineHeadingYaw(points[kLeftShoulder], points[kRightShoulder]);
+}
+
+std::optional<double> HeadingEstimator::update(const BodyPoints &points) {
+  const auto shoulders =
+      lineHeadingYaw(points[kLeftShoulder], points[kRightShoulder]);
+  if (validPoint(points[kLeftHip]) && validPoint(points[kRightHip])) {
+    const auto hips = lineHeadingYaw(points[kLeftHip], points[kRightHip]);
+    if (hips && shoulders) {
+      twist_ = wrapAngle(*shoulders - *hips);
+    }
+    return hips;
+  }
+  if (!shoulders) {
+    return std::nullopt;
+  }
+  return wrapAngle(*shoulders - twist_.value_or(0.0));
+}
+
+void HeadingEstimator::reset() { twist_.reset(); }
+
+HeadingFilter::HeadingFilter(double alpha, double max_step, int confirm_frames)
+    : alpha_(alpha), max_step_(max_step), confirm_frames_(confirm_frames) {
+  if (!std::isfinite(alpha_) || alpha_ <= 0.0 || alpha_ > 1.0) {
+    throw std::invalid_argument("Heading EMA alpha must be in (0, 1]");
+  }
+  if (!std::isfinite(max_step_) || max_step_ <= 0.0) {
+    throw std::invalid_argument("Heading max step must be finite and positive");
+  }
+  if (confirm_frames_ < 1) {
+    throw std::invalid_argument("Heading confirm frames must be at least 1");
+  }
+}
+
+std::optional<double> HeadingFilter::update(double yaw) {
+  yaw = wrapAngle(yaw);
+  if (!value_) {
+    value_ = yaw;
+    return value_;
+  }
+
+  const double step = wrapAngle(yaw - *value_);
+  if (std::abs(step) <= max_step_) {
+    clearPending();
+    value_ = wrapAngle(*value_ + alpha_ * step);
+    return value_;
+  }
+
+  if (pending_ && std::abs(wrapAngle(yaw - *pending_)) <= max_step_) {
+    ++pending_frames_;
+  } else {
+    pending_frames_ = 1;
+  }
+  pending_ = yaw;
+  if (pending_frames_ < confirm_frames_) {
+    return std::nullopt;
+  }
+  clearPending();
+  value_ = yaw;
+  return value_;
+}
+
+void HeadingFilter::reset() {
+  value_.reset();
+  clearPending();
+}
+
+const std::optional<double> &HeadingFilter::value() const { return value_; }
+
+void HeadingFilter::clearPending() {
+  pending_.reset();
+  pending_frames_ = 0;
 }
 
 std::vector<CapsuleData> buildBodyCapsules(const BodyPoints &points,
@@ -606,14 +815,17 @@ RootRelativeBodyFilter::RootRelativeBodyFilter(
     double relative_position_time_constant_sec, double root_max_speed_mps,
     double relative_max_speed_mps, double root_max_step_m,
     double relative_max_step_m, double velocity_decay_time_constant_sec,
-    double missing_point_hold_sec, double prediction_timeout_sec)
+    double missing_point_hold_sec, double prediction_timeout_sec,
+    double root_jump_distance_m, int root_jump_confirm_frames)
     : root_position_time_constant_sec_(root_position_time_constant_sec),
       root_velocity_time_constant_sec_(root_velocity_time_constant_sec),
       root_max_speed_mps_(root_max_speed_mps),
       root_max_step_m_(root_max_step_m),
       velocity_decay_time_constant_sec_(velocity_decay_time_constant_sec),
       missing_point_hold_sec_(missing_point_hold_sec),
-      prediction_timeout_sec_(prediction_timeout_sec) {
+      prediction_timeout_sec_(prediction_timeout_sec),
+      root_jump_distance_m_(root_jump_distance_m),
+      root_jump_confirm_frames_(root_jump_confirm_frames) {
   if (!std::isfinite(root_position_time_constant_sec_) ||
       root_position_time_constant_sec_ <= 0.0 ||
       !std::isfinite(root_velocity_time_constant_sec_) ||
@@ -625,7 +837,8 @@ RootRelativeBodyFilter::RootRelativeBodyFilter(
       !std::isfinite(missing_point_hold_sec_) ||
       missing_point_hold_sec_ < 0.0 ||
       !std::isfinite(prediction_timeout_sec_) ||
-      prediction_timeout_sec_ < 0.0) {
+      prediction_timeout_sec_ < 0.0 || !std::isfinite(root_jump_distance_m_) ||
+      root_jump_distance_m_ <= 0.0 || root_jump_confirm_frames_ < 1) {
     throw std::invalid_argument(
         "Root-relative body filter parameters must be finite and valid");
   }
@@ -654,10 +867,32 @@ BodyPoints RootRelativeBodyFilter::update(const BodyPoints &raw_points,
     dt_sec = std::clamp(dt_sec, 1e-3, 0.5);
   }
 
-  const bool measured = tracking_quality == BodyTrackingQuality::Measured &&
-                        validPoint(raw_points[kPelvis]);
+  // BODY_18 has no pelvis unless both hips are seen. The neck, moved back by
+  // the filtered pelvis-to-neck offset, then stands in for it, so the points
+  // that are still seen keep updating.
+  std::optional<Vec3> raw_root;
+  if (validPoint(raw_points[kPelvis])) {
+    raw_root = raw_points[kPelvis];
+  } else if (validPoint(raw_points[kNeck]) &&
+             relative_filters_[kNeck].value()) {
+    raw_root = *raw_points[kNeck] - *relative_filters_[kNeck].value();
+  }
+
+  jumped_ = false;
+  bool measured =
+      tracking_quality == BodyTrackingQuality::Measured && raw_root.has_value();
+  if (measured && root_ && dt_sec > 0.0) {
+    if (norm(*raw_root - *root_) <= root_jump_distance_m_) {
+      root_jump_frames_ = 0;
+    } else if (++root_jump_frames_ < root_jump_confirm_frames_) {
+      measured = false;
+    } else {
+      reset();
+      jumped_ = true;
+    }
+  }
   if (measured) {
-    updateMeasuredRoot(*raw_points[kPelvis], dt_sec, observation_ns);
+    updateMeasuredRoot(*raw_root, dt_sec, observation_ns);
   } else if (root_) {
     predictRoot(dt_sec, observation_ns);
   }
@@ -673,8 +908,7 @@ BodyPoints RootRelativeBodyFilter::update(const BodyPoints &raw_points,
                          predictionActive(observation_ns);
   for (std::size_t index = 1; index < kNumBody38Points; ++index) {
     if (measured && validPoint(raw_points[index])) {
-      relative_filters_[index].update(*raw_points[index] - *raw_points[kPelvis],
-                                      dt_sec);
+      relative_filters_[index].update(*raw_points[index] - *raw_root, dt_sec);
       last_relative_observation_ns_[index] = observation_ns;
     } else if (predicted && relative_filters_[index].value()) {
       // Predicted poses deliberately retain the last measured articulation
@@ -701,6 +935,7 @@ BodyPoints RootRelativeBodyFilter::update(const BodyPoints &raw_points,
 
 void RootRelativeBodyFilter::reset() {
   root_.reset();
+  root_jump_frames_ = 0;
   root_velocity_ = {};
   last_update_ns_.reset();
   last_measured_root_ns_.reset();
@@ -709,6 +944,8 @@ void RootRelativeBodyFilter::reset() {
   }
   last_relative_observation_ns_.fill(std::nullopt);
 }
+
+bool RootRelativeBodyFilter::jumped() const { return jumped_; }
 
 Vec3 RootRelativeBodyFilter::updateMeasuredRoot(const Vec3 &measurement,
                                                 double dt_sec,
@@ -831,19 +1068,37 @@ JointAngles AngleFilter::update(const JointAngles &angles, double dt) {
   return out;
 }
 
-HumanMappingNode::HumanMappingNode() : Node("human_mapping_node") {
+void AngleFilter::reset() {
+  has_ema_.fill(false);
+  has_prev_.fill(false);
+}
+
+void AngleFilter::seed(std::size_t index, double value) {
+  ema_[index] = value;
+  prev_[index] = value;
+  has_ema_[index] = true;
+  has_prev_[index] = true;
+}
+
+HumanMappingNode::HumanMappingNode(const rclcpp::NodeOptions &options)
+    : Node("human_mapping_node", options) {
   input_skeleton_topic_ = declare_parameter<std::string>(
       "input_skeleton_topic", "/zed_fusion/body_trk/skeletons");
   joint_command_topic_ = declare_parameter<std::string>(
-      "joint_command_topic", "/human/joint_commands");
+      "joint_command_topic", "/human/upper_body_targets");
   collider_topic_ =
       declare_parameter<std::string>("collider_topic", "/human/body_colliders");
+  pose_topic_ = declare_parameter<std::string>("pose_topic", "/human/pose");
   fallback_frame_id_ =
       declare_parameter<std::string>("fallback_frame_id", "fusion_world");
   publish_rate_hz_ = declare_parameter<double>("publish_rate_hz", 30.0);
   stale_timeout_sec_ = declare_parameter<double>("stale_timeout_sec", 0.5);
   min_confidence_ = declare_parameter<double>("min_confidence", 70.0);
   require_body_38_ = declare_parameter<bool>("require_body_38", false);
+  const double selection_switch_margin =
+      declare_parameter<double>("selection_switch_margin", 10.0);
+  const int selection_switch_frames = static_cast<int>(
+      declare_parameter<int64_t>("selection_switch_frames", 30));
 
   const double root_position_time_constant_sec =
       declare_parameter<double>("root_position_time_constant_sec", 0.12);
@@ -874,12 +1129,14 @@ HumanMappingNode::HumanMappingNode() : Node("human_mapping_node") {
   const double angle_alpha = declare_parameter<double>("angle_ema_alpha", 0.25);
   const double angle_max_rate_deg =
       declare_parameter<double>("angle_max_rate_deg", 100.0);
-
-  enable_neutral_calibration_ =
-      declare_parameter<bool>("enable_neutral_calibration", true);
-  startup_delay_sec_ = declare_parameter<double>("startup_delay_sec", 5.0);
-  neutral_calibration_duration_ =
-      declare_parameter<double>("neutral_calibration_duration", 10.0);
+  const double heading_alpha =
+      declare_parameter<double>("heading_ema_alpha", 0.25);
+  const double root_jump_distance_m =
+      declare_parameter<double>("root_jump_distance_m", 0.5);
+  const double heading_jump_deg =
+      declare_parameter<double>("heading_jump_deg", 60.0);
+  const int jump_confirm_frames =
+      static_cast<int>(declare_parameter<int64_t>("jump_confirm_frames", 5));
 
   joint_names_ = declare_parameter<std::vector<std::string>>("joint_names",
                                                              kControlledJoints);
@@ -897,7 +1154,8 @@ HumanMappingNode::HumanMappingNode() : Node("human_mapping_node") {
       "gains");
   bias_ = vectorToArray(
       declare_parameter<std::vector<double>>(
-          "bias", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}),
+          "bias", {0.0, 0.0, 0.0, 0.086, -0.034, -0.013, 1.385, 0.086, 0.034,
+                   0.013, 1.385}),
       "bias");
   q_min_ = vectorToArray(
       declare_parameter<std::vector<double>>(
@@ -929,27 +1187,31 @@ HumanMappingNode::HumanMappingNode() : Node("human_mapping_node") {
         "Parameter 'point_filter_reset_gap_sec' must be finite and positive");
   }
 
-  point_filter_ = std::make_unique<RootRelativeBodyFilter>(
-      root_position_time_constant_sec, root_velocity_time_constant_sec,
-      relative_position_time_constant_sec, root_max_speed_mps,
-      relative_max_speed_mps, root_max_step_m, relative_max_step_m,
-      root_velocity_decay_time_constant_sec, missing_point_hold_sec,
-      point_prediction_timeout_sec);
-  capsule_filter_ = std::make_unique<CapsuleAnatomyFilter>(
-      capsule_max_length_change_fraction, capsule_missing_hold_sec);
+  filter_config_ = BodyFilterConfig{root_position_time_constant_sec,
+                                    root_velocity_time_constant_sec,
+                                    relative_position_time_constant_sec,
+                                    root_max_speed_mps,
+                                    relative_max_speed_mps,
+                                    root_max_step_m,
+                                    relative_max_step_m,
+                                    root_velocity_decay_time_constant_sec,
+                                    missing_point_hold_sec,
+                                    point_prediction_timeout_sec,
+                                    root_jump_distance_m,
+                                    jump_confirm_frames,
+                                    capsule_max_length_change_fraction,
+                                    capsule_missing_hold_sec};
+  point_filter_ = makePointFilter();
+  capsule_filter_ = makeCapsuleFilter();
   angle_filter_ =
       std::make_unique<AngleFilter>(angle_alpha, angle_max_rate_deg);
+  body_selector_ = std::make_unique<StickyBodySelector>(
+      selection_switch_margin, selection_switch_frames);
+  heading_filter_ = std::make_unique<HeadingFilter>(
+      heading_alpha, heading_jump_deg * kPi / 180.0, jump_confirm_frames);
 
-  node_start_ns_ = now().nanoseconds();
-  calibration_done_ = !enable_neutral_calibration_;
-  neutral_offset_.fill(0.0);
-  neutral_initialized_.fill(!enable_neutral_calibration_);
-  last_delta_.fill(0.0);
-  has_last_delta_.fill(false);
-  calibration_linear_sum_.fill(0.0);
-  calibration_sin_sum_.fill(0.0);
-  calibration_cos_sum_.fill(0.0);
-  calibration_sample_count_.fill(0);
+  last_target_.fill(0.0);
+  has_last_target_.fill(false);
 
   rclcpp::QoS sensor_qos(rclcpp::KeepLast(1));
   sensor_qos.best_effort();
@@ -957,6 +1219,7 @@ HumanMappingNode::HumanMappingNode() : Node("human_mapping_node") {
 
   joint_pub_ = create_publisher<JointState>(joint_command_topic_, sensor_qos);
   collider_pub_ = create_publisher<CapsuleArray>(collider_topic_, sensor_qos);
+  pose_pub_ = create_publisher<PoseStamped>(pose_topic_, sensor_qos);
   skeleton_sub_ = create_subscription<ObjectsStamped>(
       input_skeleton_topic_, sensor_qos,
       std::bind(&HumanMappingNode::skeletonCallback, this,
@@ -967,14 +1230,17 @@ HumanMappingNode::HumanMappingNode() : Node("human_mapping_node") {
   timer_ = create_wall_timer(period,
                              std::bind(&HumanMappingNode::timerCallback, this));
 
-  RCLCPP_INFO(get_logger(), "human_mapping_node ready: %s -> %s, %s",
+  RCLCPP_INFO(get_logger(), "human_mapping_node ready: %s -> %s, %s, %s",
               input_skeleton_topic_.c_str(), joint_command_topic_.c_str(),
-              collider_topic_.c_str());
+              collider_topic_.c_str(), pose_topic_.c_str());
 }
 
 void HumanMappingNode::skeletonCallback(const ObjectsStamped::SharedPtr msg) {
-  const Object *obj = selectBody(*msg);
-  if (obj == nullptr) {
+  const auto eligible = eligibleBodies(*msg);
+  const Object *selected = selectBody(eligible);
+  if (eligible.empty()) {
+    // A message without anybody removes no collider: the last ones stay
+    // until stale_timeout_sec.
     return;
   }
 
@@ -985,43 +1251,226 @@ void HumanMappingNode::skeletonCallback(const ObjectsStamped::SharedPtr msg) {
   if (observation_ns <= 0) {
     observation_ns = now_ns;
   }
-  preparePointFilters(obj->label_id, observation_ns);
-  const auto points = filteredPoints(*obj, observation_ns);
+
+  // Every body gets colliders; only the selected one gives the joint targets
+  // and the pose.
+  std::vector<CapsuleData> capsules;
+  if (selected != nullptr) {
+    capsules = updateSelectedBody(*selected, *msg, observation_ns, now_ns);
+  }
+  appendOtherBodies(eligible, selected, observation_ns, capsules);
+  latest_colliders_ = ColliderResult{
+      msg->header.stamp,
+      msg->header.frame_id.empty() ? fallback_frame_id_ : msg->header.frame_id,
+      std::move(capsules)};
+  latest_colliders_time_ns_ = now_ns;
+}
+
+std::vector<CapsuleData>
+HumanMappingNode::updateSelectedBody(const Object &obj,
+                                     const ObjectsStamped &msg,
+                                     int64_t observation_ns, int64_t now_ns) {
+  preparePointFilters(obj.label_id, observation_ns);
+  const auto points = filteredPoints(obj, observation_ns);
+  if (point_filter_->jumped()) {
+    capsule_filter_->reset();
+    heading_filter_->reset();
+    heading_estimator_.reset();
+  }
   JointAngles raw_angles;
-  const bool estimate_angles = bodyFormatSupportsJointAngles(obj->body_format);
+  const bool estimate_angles = bodyFormatSupportsJointAngles(obj.body_format);
   if (estimate_angles) {
     raw_angles = estimateJointAngles(points);
   }
   auto capsules = capsule_filter_->update(buildCapsules(points),
                                           points[kPelvis], observation_ns);
   if (!hasUsableObservation(raw_angles, capsules)) {
-    return;
+    // A held body that no longer gives anything must not keep out one that
+    // does: the next message picks the most confident body again.
+    body_selector_->reset();
+    return {};
   }
+  last_usable_observation_ns_ = observation_ns;
+  selected_capsules_ = capsules;
+  selected_capsules_ns_ = observation_ns;
 
-  std::array<double, kNumJoints> delta{};
+  std::array<double, kNumJoints> q_des = q_home_;
   if (estimate_angles) {
+    if (joints_at_home_) {
+      restartAnglesFromHome();
+    }
     const double angle_dt = angleDt(now_ns);
-    const auto filtered_angles = angle_filter_->update(raw_angles, angle_dt);
-    delta = neutralDelta(filtered_angles, now_ns);
-  }
-
-  std::array<double, kNumJoints> q_des{};
-  for (std::size_t i = 0; i < kNumJoints; ++i) {
-    q_des[i] =
-        std::clamp(q_home_[i] + signs_[i] * gains_[i] * delta[i] + bias_[i],
-                   q_min_[i], q_max_[i]);
+    q_des = jointTargets(angle_filter_->update(raw_angles, angle_dt));
   }
 
   latest_result_ = MappingResult{
-      msg->header.stamp,
-      msg->header.frame_id.empty() ? fallback_frame_id_ : msg->header.frame_id,
-      q_des, std::move(capsules)};
+      msg.header.stamp,
+      msg.header.frame_id.empty() ? fallback_frame_id_ : msg.header.frame_id,
+      q_des, estimatePose(points, observation_ns)};
   latest_result_time_ns_ = now_ns;
+  joints_at_home_ = false;
+  return capsules;
 }
 
-const Object *HumanMappingNode::selectBody(const ObjectsStamped &msg) {
-  const Object *best = nullptr;
-  double best_confidence = -1.0;
+void HumanMappingNode::appendOtherBodies(
+    const std::vector<const Object *> &eligible, const Object *selected,
+    int64_t observation_ns, std::vector<CapsuleData> &capsules) {
+  int untracked = 0;
+  for (const Object *obj : eligible) {
+    if (obj == selected) {
+      continue;
+    }
+    if (obj->label_id < 0) {
+      // Without a tracking id there is nothing to keep filters under, so
+      // these capsules are the measured ones and are not held.
+      BodyTrack track = makeBodyTrack();
+      updateTrack(track, *obj, observation_ns,
+                  "untracked" + std::to_string(untracked++) + "/");
+      capsules.insert(capsules.end(), track.capsules.begin(),
+                      track.capsules.end());
+      continue;
+    }
+    auto found = other_bodies_.find(obj->label_id);
+    if (found != other_bodies_.end()) {
+      const double gap_sec =
+          static_cast<double>(observation_ns - found->second.last_seen_ns) *
+          1e-9;
+      if (gap_sec < 0.0 || gap_sec > point_filter_reset_gap_sec_) {
+        other_bodies_.erase(found);
+        found = other_bodies_.end();
+      }
+    }
+    if (found == other_bodies_.end()) {
+      found = other_bodies_.emplace(obj->label_id, makeBodyTrack()).first;
+    }
+    updateTrack(found->second, *obj, observation_ns,
+                "body" + std::to_string(obj->label_id) + "/");
+  }
+
+  for (auto it = other_bodies_.begin(); it != other_bodies_.end();) {
+    const BodyTrack &track = it->second;
+    const double age_sec =
+        static_cast<double>(observation_ns - track.last_seen_ns) * 1e-9;
+    // The selected body has its own filters, and a body missing from the
+    // messages keeps its last capsules for the hold time only.
+    const bool is_selected = selected != nullptr && selected->label_id >= 0 &&
+                             it->first == selected->label_id;
+    if (is_selected || age_sec < 0.0 ||
+        age_sec > filter_config_.capsule_missing_hold_sec) {
+      it = other_bodies_.erase(it);
+      continue;
+    }
+    capsules.insert(capsules.end(), track.capsules.begin(),
+                    track.capsules.end());
+    ++it;
+  }
+}
+
+void HumanMappingNode::updateTrack(BodyTrack &track, const Object &obj,
+                                   int64_t observation_ns,
+                                   const std::string &name_prefix) {
+  const BodyPoints points = track.point_filter->update(
+      canonicalBodyPoints(obj), bodyTrackingQuality(obj), observation_ns);
+  if (track.point_filter->jumped()) {
+    track.capsule_filter->reset();
+  }
+  track.capsules = track.capsule_filter->update(
+      buildCapsules(points), points[kPelvis], observation_ns);
+  // The selected body keeps the plain capsule names; the others say whose
+  // they are.
+  for (auto &capsule : track.capsules) {
+    capsule.name = name_prefix + capsule.name;
+  }
+  track.last_seen_ns = observation_ns;
+}
+
+void HumanMappingNode::keepAsOtherBody(int body_id) {
+  if (body_id < 0 || selected_capsules_.empty()) {
+    selected_capsules_.clear();
+    return;
+  }
+  BodyTrack track = makeBodyTrack();
+  track.capsules = std::move(selected_capsules_);
+  selected_capsules_.clear();
+  for (auto &capsule : track.capsules) {
+    capsule.name = "body" + std::to_string(body_id) + "/" + capsule.name;
+  }
+  track.last_seen_ns = selected_capsules_ns_;
+  other_bodies_.insert_or_assign(body_id, std::move(track));
+}
+
+std::unique_ptr<RootRelativeBodyFilter>
+HumanMappingNode::makePointFilter() const {
+  const auto &config = filter_config_;
+  return std::make_unique<RootRelativeBodyFilter>(
+      config.root_position_time_constant_sec,
+      config.root_velocity_time_constant_sec,
+      config.relative_position_time_constant_sec, config.root_max_speed_mps,
+      config.relative_max_speed_mps, config.root_max_step_m,
+      config.relative_max_step_m, config.root_velocity_decay_time_constant_sec,
+      config.missing_point_hold_sec, config.point_prediction_timeout_sec,
+      config.root_jump_distance_m, config.jump_confirm_frames);
+}
+
+std::unique_ptr<CapsuleAnatomyFilter>
+HumanMappingNode::makeCapsuleFilter() const {
+  return std::make_unique<CapsuleAnatomyFilter>(
+      filter_config_.capsule_max_length_change_fraction,
+      filter_config_.capsule_missing_hold_sec);
+}
+
+BodyTrack HumanMappingNode::makeBodyTrack() const {
+  BodyTrack track;
+  track.point_filter = makePointFilter();
+  track.capsule_filter = makeCapsuleFilter();
+  return track;
+}
+
+std::optional<HumanPose>
+HumanMappingNode::estimatePose(const BodyPoints &points,
+                               int64_t observation_ns) {
+  // A heading that cannot be measured in this message is not replaced by an
+  // older one: the pose is left out and its consumer sees the topic go quiet.
+  const auto heading = heading_estimator_.update(points);
+  if (!heading) {
+    return std::nullopt;
+  }
+  if (last_heading_observation_ns_ &&
+      static_cast<double>(observation_ns - *last_heading_observation_ns_) *
+              1e-9 >
+          point_filter_reset_gap_sec_) {
+    heading_filter_->reset();
+  }
+  last_heading_observation_ns_ = observation_ns;
+
+  const auto yaw = heading_filter_->update(*heading);
+  if (!yaw || !validPoint(points[kPelvis])) {
+    return std::nullopt;
+  }
+  return HumanPose{*points[kPelvis], *yaw};
+}
+
+// The joint topic has been carrying q_home, and the robot is there. Smoothing
+// and rate limiting start again from the measured angles that map to q_home,
+// not from the pose of before the gap, so the targets leave q_home at
+// angle_max_rate_deg.
+void HumanMappingNode::restartAnglesFromHome() {
+  angle_filter_->reset();
+  last_angle_time_ns_.reset();
+  has_last_target_.fill(false);
+  for (std::size_t i = 0; i < kNumJoints; ++i) {
+    const double scale = signs_[i] * gains_[i];
+    if (std::abs(scale) <= kEps) {
+      continue;
+    }
+    const double home = (q_home_[i] - bias_[i]) / scale;
+    angle_filter_->seed(i, isCircularJoint(i) ? wrapAngle(home) : home);
+  }
+}
+
+std::vector<const Object *>
+HumanMappingNode::eligibleBodies(const ObjectsStamped &msg) {
+  std::vector<const Object *> eligible;
   for (const auto &obj : msg.objects) {
     if (!obj.skeleton_available) {
       continue;
@@ -1042,12 +1491,20 @@ const Object *HumanMappingNode::selectBody(const ObjectsStamped &msg) {
         bodyFormatKeypointCount(body_format)) {
       continue;
     }
-    if (static_cast<double>(obj.confidence) > best_confidence) {
-      best = &obj;
-      best_confidence = static_cast<double>(obj.confidence);
-    }
+    eligible.push_back(&obj);
   }
-  return best;
+  return eligible;
+}
+
+const Object *
+HumanMappingNode::selectBody(const std::vector<const Object *> &eligible) {
+  std::vector<BodyCandidate> candidates;
+  candidates.reserve(eligible.size());
+  for (const Object *obj : eligible) {
+    candidates.push_back({obj->label_id, static_cast<double>(obj->confidence)});
+  }
+  const int selected = body_selector_->select(candidates);
+  return selected < 0 ? nullptr : eligible[selected];
 }
 
 void HumanMappingNode::warnRejectedBodyFormat(int body_format) {
@@ -1077,14 +1534,30 @@ BodyPoints HumanMappingNode::filteredPoints(const Object &obj,
 
 void HumanMappingNode::preparePointFilters(int body_id,
                                            int64_t observation_ns) {
-  if (shouldResetPointFilters(filtered_body_id_, last_point_observation_ns_,
+  // The gap is measured from the last usable observation, not from the last
+  // message with this body in it: a body that stays in the messages without
+  // giving anything usable must not resume from where it was before.
+  if (filtered_body_id_ && *filtered_body_id_ != body_id) {
+    keepAsOtherBody(*filtered_body_id_);
+  }
+  if (shouldResetPointFilters(filtered_body_id_, last_usable_observation_ns_,
                               body_id, observation_ns,
                               point_filter_reset_gap_sec_)) {
-    point_filter_->reset();
-    capsule_filter_->reset();
+    resetBodyFilters();
+    last_usable_observation_ns_.reset();
   }
   filtered_body_id_ = body_id;
-  last_point_observation_ns_ = observation_ns;
+  if (!last_usable_observation_ns_) {
+    last_usable_observation_ns_ = observation_ns;
+  }
+}
+
+void HumanMappingNode::resetBodyFilters() {
+  point_filter_->reset();
+  capsule_filter_->reset();
+  heading_filter_->reset();
+  heading_estimator_.reset();
+  last_heading_observation_ns_.reset();
 }
 
 double HumanMappingNode::angleDt(int64_t now_ns) {
@@ -1096,99 +1569,25 @@ double HumanMappingNode::angleDt(int64_t now_ns) {
   return std::clamp(dt, 1e-3, 0.2);
 }
 
+// The robot copies the human's angles as they are measured: a target is the
+// angle times its sign and gain, plus a fixed offset (bias) where the robot's
+// zero is another pose than the measured angle's zero. No pose of the human
+// is taken as a reference. A joint that this message does not measure holds
+// its last target, or q_home when it has had none since the targets were last
+// at q_home.
 std::array<double, kNumJoints>
-HumanMappingNode::neutralDelta(const JointAngles &angles, int64_t now_ns) {
+HumanMappingNode::jointTargets(const JointAngles &angles) {
   std::array<double, kNumJoints> out{};
-
-  auto holdOrUpdate = [&](std::size_t index, double value, bool valid) {
-    if (valid) {
-      last_delta_[index] = value;
-      has_last_delta_[index] = true;
-    }
-    out[index] = has_last_delta_[index] ? last_delta_[index] : 0.0;
-  };
-
-  if (!enable_neutral_calibration_) {
-    for (std::size_t i = 0; i < kNumJoints; ++i) {
-      holdOrUpdate(i, angles.values[i], angles.valid[i]);
-    }
-    return out;
-  }
-
-  const double startup_elapsed =
-      static_cast<double>(now_ns - node_start_ns_) * 1e-9;
-  if (startup_elapsed < startup_delay_sec_) {
-    return out;
-  }
-
-  if (!calibration_done_) {
-    if (!calibration_start_ns_) {
-      calibration_start_ns_ = now_ns;
-      calibration_linear_sum_.fill(0.0);
-      calibration_sin_sum_.fill(0.0);
-      calibration_cos_sum_.fill(0.0);
-      calibration_sample_count_.fill(0);
-      RCLCPP_INFO(get_logger(), "Neutral calibration started for %.2fs.",
-                  neutral_calibration_duration_);
-    }
-
-    for (std::size_t i = 0; i < kNumJoints; ++i) {
-      if (!angles.valid[i]) {
-        continue;
-      }
-      if (isCircularJoint(i)) {
-        calibration_sin_sum_[i] += std::sin(angles.values[i]);
-        calibration_cos_sum_[i] += std::cos(angles.values[i]);
-      } else {
-        calibration_linear_sum_[i] += angles.values[i];
-      }
-      ++calibration_sample_count_[i];
-    }
-
-    const double elapsed =
-        static_cast<double>(now_ns - *calibration_start_ns_) * 1e-9;
-    if (elapsed < neutral_calibration_duration_) {
-      return out;
-    }
-
-    for (std::size_t i = 0; i < kNumJoints; ++i) {
-      if (calibration_sample_count_[i] == 0) {
-        continue;
-      }
-      if (isCircularJoint(i)) {
-        neutral_offset_[i] =
-            std::atan2(calibration_sin_sum_[i], calibration_cos_sum_[i]);
-      } else {
-        neutral_offset_[i] = calibration_linear_sum_[i] /
-                             static_cast<double>(calibration_sample_count_[i]);
-      }
-      neutral_initialized_[i] = true;
-    }
-    calibration_done_ = true;
-    RCLCPP_INFO(get_logger(), "Neutral calibration completed.");
-  }
-
   for (std::size_t i = 0; i < kNumJoints; ++i) {
-    if (!angles.valid[i]) {
-      holdOrUpdate(i, 0.0, false);
-      continue;
+    if (angles.valid[i]) {
+      double target = signs_[i] * gains_[i] * angles.values[i] + bias_[i];
+      if (isCircularJoint(i)) {
+        target = wrapAngle(target);
+      }
+      last_target_[i] = std::clamp(target, q_min_[i], q_max_[i]);
+      has_last_target_[i] = true;
     }
-
-    if (!neutral_initialized_[i]) {
-      neutral_offset_[i] = angles.values[i];
-      neutral_initialized_[i] = true;
-      holdOrUpdate(i, 0.0, true);
-      RCLCPP_INFO(get_logger(),
-                  "Initialized neutral for previously unobserved joint '%s'.",
-                  joint_names_[i].c_str());
-      continue;
-    }
-
-    double delta = angles.values[i] - neutral_offset_[i];
-    if (isCircularJoint(i)) {
-      delta = wrapAngle(delta);
-    }
-    holdOrUpdate(i, delta, true);
+    out[i] = has_last_target_[i] ? last_target_[i] : q_home_[i];
   }
   return out;
 }
@@ -1203,27 +1602,36 @@ HumanMappingNode::buildCapsules(const BodyPoints &points) {
 
 void HumanMappingNode::timerCallback() {
   const auto now_time = now();
-  if (!latest_result_ || isStale(now_time.nanoseconds())) {
-    publishEmptyAndNeutral(now_time);
+  const int64_t now_ns = now_time.nanoseconds();
+  // The colliders cover every body and the joint targets one of them, so
+  // each goes stale by itself.
+  if (!latest_colliders_ || isStale(latest_colliders_time_ns_, now_ns)) {
+    publishColliders(now_time, fallback_frame_id_, {});
+  } else {
+    publishColliders(latest_colliders_->stamp, latest_colliders_->frame_id,
+                     latest_colliders_->capsules);
+  }
+
+  if (!latest_result_ || isStale(latest_result_time_ns_, now_ns)) {
+    publishJointCommand(now_time, q_home_);
+    joints_at_home_ = true;
     return;
   }
 
   publishJointCommand(latest_result_->stamp, latest_result_->q_des);
-  publishColliders(latest_result_->stamp, latest_result_->frame_id,
-                   latest_result_->capsules);
+  if (latest_result_->pose) {
+    publishPose(latest_result_->stamp, latest_result_->frame_id,
+                *latest_result_->pose);
+  }
 }
 
-bool HumanMappingNode::isStale(int64_t now_ns) const {
-  if (!latest_result_time_ns_) {
+bool HumanMappingNode::isStale(const std::optional<int64_t> &result_time_ns,
+                               int64_t now_ns) const {
+  if (!result_time_ns) {
     return true;
   }
-  return static_cast<double>(now_ns - *latest_result_time_ns_) * 1e-9 >
+  return static_cast<double>(now_ns - *result_time_ns) * 1e-9 >
          stale_timeout_sec_;
-}
-
-void HumanMappingNode::publishEmptyAndNeutral(const rclcpp::Time &stamp) {
-  publishJointCommand(stamp, q_home_);
-  publishColliders(stamp, fallback_frame_id_, {});
 }
 
 void HumanMappingNode::publishJointCommand(
@@ -1267,6 +1675,20 @@ void HumanMappingNode::publishColliders(
     const rclcpp::Time &stamp, const std::string &frame_id,
     const std::vector<CapsuleData> &capsules) {
   publishColliders(toMsg(stamp), frame_id, capsules);
+}
+
+void HumanMappingNode::publishPose(const Time &stamp,
+                                   const std::string &frame_id,
+                                   const HumanPose &pose) {
+  PoseStamped msg;
+  msg.header.stamp = stamp;
+  msg.header.frame_id = frame_id.empty() ? fallback_frame_id_ : frame_id;
+  msg.pose.position = toPoint(pose.position);
+  msg.pose.orientation.x = 0.0;
+  msg.pose.orientation.y = 0.0;
+  msg.pose.orientation.z = std::sin(0.5 * pose.yaw);
+  msg.pose.orientation.w = std::cos(0.5 * pose.yaw);
+  pose_pub_->publish(msg);
 }
 
 Time HumanMappingNode::toMsg(const rclcpp::Time &stamp) const {

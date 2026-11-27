@@ -120,6 +120,10 @@ private:
 
   void normalizeMode();
 
+  void resolveCameraSerials();
+
+  void buildUncalibratedFusionConfigurations();
+
   void selectConfiguredFusionConfigurations();
 
   void validateFusionConfigurations() const;

@@ -15,6 +15,7 @@
 #include <builtin_interfaces/msg/time.hpp>
 #include <g1_cbf_msg/msg/capsule.hpp>
 #include <g1_cbf_msg/msg/capsule_array.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <zed_msgs/msg/object.hpp>
@@ -26,6 +27,7 @@ using Time = builtin_interfaces::msg::Time;
 using Capsule = g1_cbf_msg::msg::Capsule;
 using CapsuleArray = g1_cbf_msg::msg::CapsuleArray;
 using JointState = sensor_msgs::msg::JointState;
+using PoseStamped = geometry_msgs::msg::PoseStamped;
 using Object = zed_msgs::msg::Object;
 using ObjectsStamped = zed_msgs::msg::ObjectsStamped;
 
@@ -93,6 +95,38 @@ enum class BodyTrackingQuality {
 
 BodyTrackingQuality bodyTrackingQuality(const Object &obj);
 
+struct BodyCandidate {
+  int label_id = -1;
+  double confidence = 0.0;
+};
+
+// Chooses which tracked body to follow and keeps following it. The held
+// label_id is replaced at once when it is missing from a message, and
+// otherwise only after one other body has had at least switch_margin more
+// confidence for switch_frames messages in a row. Bodies without a tracking id
+// (label_id < 0) cannot be recognised in the next message, so they are never
+// held.
+class StickyBodySelector {
+public:
+  StickyBodySelector(double switch_margin, int switch_frames);
+
+  // Index into candidates of the body to use, or -1 when there is none.
+  int select(const std::vector<BodyCandidate> &candidates);
+
+  void reset();
+
+  const std::optional<int> &currentId() const;
+
+private:
+  void clearChallenger();
+
+  double switch_margin_;
+  int switch_frames_;
+  std::optional<int> current_id_;
+  std::optional<int> challenger_id_;
+  int challenger_frames_ = 0;
+};
+
 struct JointAngles {
   std::array<double, kNumJoints> values{};
   std::array<bool, kNumJoints> valid{};
@@ -103,6 +137,51 @@ bool isCircularJoint(std::size_t index);
 double wrapAngle(double angle);
 
 JointAngles estimateJointAngles(const BodyPoints &points);
+
+// Yaw of the direction the body faces about the frame's +z axis, from the hip
+// line, or from the shoulder line when a hip is missing. Empty when neither
+// pair is present or the line is too short in the horizontal plane to give a
+// direction.
+std::optional<double> estimateHeadingYaw(const BodyPoints &points);
+
+// estimateHeadingYaw for one body over time. The shoulder line turns with the
+// waist, so while it stands in for a missing hip the last measured twist
+// between the two lines is taken off it and the heading stays the hips'.
+class HeadingEstimator {
+public:
+  std::optional<double> update(const BodyPoints &points);
+
+  void reset();
+
+private:
+  std::optional<double> twist_;
+};
+
+// Wrap-aware EMA of a heading. A sample more than max_step from the filtered
+// value is not a turn between two messages: it is left out, and update returns
+// nothing, until confirm_frames samples in a row agree with each other. The
+// filter then restarts at the new heading, so the step is not smoothed.
+class HeadingFilter {
+public:
+  explicit HeadingFilter(double alpha, double max_step = kPi,
+                         int confirm_frames = 1);
+
+  std::optional<double> update(double yaw);
+
+  void reset();
+
+  const std::optional<double> &value() const;
+
+private:
+  void clearPending();
+
+  double alpha_;
+  double max_step_;
+  int confirm_frames_;
+  std::optional<double> value_;
+  std::optional<double> pending_;
+  int pending_frames_ = 0;
+};
 
 class TimeAwarePointFilter {
 public:
@@ -132,13 +211,22 @@ public:
                          double relative_max_step_m,
                          double velocity_decay_time_constant_sec,
                          double missing_point_hold_sec,
-                         double prediction_timeout_sec);
+                         double prediction_timeout_sec,
+                         double root_jump_distance_m = 0.5,
+                         int root_jump_confirm_frames = 5);
 
+  // A measured root more than root_jump_distance_m from the filtered one is
+  // treated as an unmeasured message until root_jump_confirm_frames of them
+  // have come in a row. The filter then restarts at the new place, because a
+  // body that far away is a different one or a new track, not a movement.
   BodyPoints update(const BodyPoints &raw_points,
                     BodyTrackingQuality tracking_quality,
                     int64_t observation_ns);
 
   void reset();
+
+  // Whether the last update restarted the filter at a new root position.
+  bool jumped() const;
 
 private:
   Vec3 updateMeasuredRoot(const Vec3 &measurement, double dt_sec,
@@ -155,6 +243,10 @@ private:
   double velocity_decay_time_constant_sec_;
   double missing_point_hold_sec_;
   double prediction_timeout_sec_;
+  double root_jump_distance_m_;
+  int root_jump_confirm_frames_;
+  int root_jump_frames_ = 0;
+  bool jumped_ = false;
   std::optional<Vec3> root_;
   Vec3 root_velocity_{};
   std::optional<int64_t> last_update_ns_;
@@ -175,6 +267,12 @@ public:
 
   JointAngles update(const JointAngles &angles, double dt);
 
+  void reset();
+
+  // Makes value the joint's last output, so the next one is smoothed and
+  // rate-limited from there.
+  void seed(std::size_t index, double value);
+
 private:
   double alpha_;
   double max_rate_;
@@ -182,15 +280,17 @@ private:
   std::array<double, kNumJoints> prev_;
   std::array<bool, kNumJoints> has_ema_;
   std::array<bool, kNumJoints> has_prev_;
+  // Shoulder pitch runs from -150 to 210 deg, the range estimateJointAngles
+  // reports it in, so that an arm straight overhead is not at a limit.
   const std::array<std::pair<double, double>, kNumJoints> limits_ = {
       std::pair<double, double>{-kPi, kPi},
       std::pair<double, double>{-60.0 * kPi / 180.0, 60.0 * kPi / 180.0},
       std::pair<double, double>{-60.0 * kPi / 180.0, 60.0 * kPi / 180.0},
-      std::pair<double, double>{-180.0 * kPi / 180.0, 180.0 * kPi / 180.0},
+      std::pair<double, double>{-150.0 * kPi / 180.0, 210.0 * kPi / 180.0},
       std::pair<double, double>{-90.0 * kPi / 180.0, 150.0 * kPi / 180.0},
       std::pair<double, double>{-kPi, kPi},
       std::pair<double, double>{0.0, 180.0 * kPi / 180.0},
-      std::pair<double, double>{-180.0 * kPi / 180.0, 180.0 * kPi / 180.0},
+      std::pair<double, double>{-150.0 * kPi / 180.0, 210.0 * kPi / 180.0},
       std::pair<double, double>{-90.0 * kPi / 180.0, 150.0 * kPi / 180.0},
       std::pair<double, double>{-kPi, kPi},
       std::pair<double, double>{0.0, 180.0 * kPi / 180.0}};
@@ -240,21 +340,94 @@ private:
   std::optional<Vec3> previous_body_root_;
 };
 
+struct HumanPose {
+  Vec3 position;
+  double yaw = 0.0;
+};
+
+// Joint targets and pose of the selected body.
 struct MappingResult {
   Time stamp;
   std::string frame_id;
   std::array<double, kNumJoints> q_des{};
+  std::optional<HumanPose> pose;
+};
+
+// Colliders of every body in the last skeleton message.
+struct ColliderResult {
+  Time stamp;
+  std::string frame_id;
   std::vector<CapsuleData> capsules;
+};
+
+// Settings of the point and capsule filters, of which every body has its own.
+struct BodyFilterConfig {
+  double root_position_time_constant_sec = 0.12;
+  double root_velocity_time_constant_sec = 0.30;
+  double relative_position_time_constant_sec = 0.10;
+  double root_max_speed_mps = 3.0;
+  double relative_max_speed_mps = 6.0;
+  double root_max_step_m = 0.25;
+  double relative_max_step_m = 0.25;
+  double root_velocity_decay_time_constant_sec = 0.35;
+  double missing_point_hold_sec = 0.25;
+  double point_prediction_timeout_sec = 0.50;
+  double root_jump_distance_m = 0.5;
+  int jump_confirm_frames = 5;
+  double capsule_max_length_change_fraction = 0.5;
+  double capsule_missing_hold_sec = 0.25;
+};
+
+// A body in the skeleton messages that is not the selected one. Only its
+// colliders are published.
+struct BodyTrack {
+  std::unique_ptr<RootRelativeBodyFilter> point_filter;
+  std::unique_ptr<CapsuleAnatomyFilter> capsule_filter;
+  // Its capsules from the last message it was in, published for
+  // capsule_missing_hold_sec while it is missing from the messages.
+  std::vector<CapsuleData> capsules;
+  int64_t last_seen_ns = 0;
 };
 
 class HumanMappingNode : public rclcpp::Node {
 public:
-  HumanMappingNode();
+  explicit HumanMappingNode(
+      const rclcpp::NodeOptions &options = rclcpp::NodeOptions());
 
 private:
   void skeletonCallback(const ObjectsStamped::SharedPtr msg);
 
-  const Object *selectBody(const ObjectsStamped &msg);
+  // The bodies of a message that can be tracked at all.
+  std::vector<const Object *> eligibleBodies(const ObjectsStamped &msg);
+
+  // The body whose joint targets and pose are published.
+  const Object *selectBody(const std::vector<const Object *> &eligible);
+
+  // Joint targets and pose of the selected body. Returns its capsules, or
+  // none when this message gives nothing usable for it.
+  std::vector<CapsuleData> updateSelectedBody(const Object &obj,
+                                              const ObjectsStamped &msg,
+                                              int64_t observation_ns,
+                                              int64_t now_ns);
+
+  // Appends the capsules of every other body, those held for a body that is
+  // missing from this message included.
+  void appendOtherBodies(const std::vector<const Object *> &eligible,
+                         const Object *selected, int64_t observation_ns,
+                         std::vector<CapsuleData> &capsules);
+
+  void updateTrack(BodyTrack &track, const Object &obj, int64_t observation_ns,
+                   const std::string &name_prefix);
+
+  // Hands the capsules of the body that was selected until now to the other
+  // bodies, so they are held like those of any body that goes missing.
+  void keepAsOtherBody(int body_id);
+
+  std::unique_ptr<RootRelativeBodyFilter> makePointFilter() const;
+
+  std::unique_ptr<CapsuleAnatomyFilter> makeCapsuleFilter() const;
+
+  BodyTrack makeBodyTrack() const;
 
   void warnRejectedBodyFormat(int body_format);
 
@@ -262,18 +435,23 @@ private:
 
   void preparePointFilters(int body_id, int64_t observation_ns);
 
+  void resetBodyFilters();
+
+  std::optional<HumanPose> estimatePose(const BodyPoints &points,
+                                        int64_t observation_ns);
+
+  void restartAnglesFromHome();
+
   double angleDt(int64_t now_ns);
 
-  std::array<double, kNumJoints> neutralDelta(const JointAngles &angles,
-                                              int64_t now_ns);
+  std::array<double, kNumJoints> jointTargets(const JointAngles &angles);
 
   std::vector<CapsuleData> buildCapsules(const BodyPoints &points);
 
   void timerCallback();
 
-  bool isStale(int64_t now_ns) const;
-
-  void publishEmptyAndNeutral(const rclcpp::Time &stamp);
+  bool isStale(const std::optional<int64_t> &result_time_ns,
+               int64_t now_ns) const;
 
   void publishJointCommand(const Time &stamp,
                            const std::array<double, kNumJoints> &q_des);
@@ -287,6 +465,9 @@ private:
   void publishColliders(const rclcpp::Time &stamp, const std::string &frame_id,
                         const std::vector<CapsuleData> &capsules);
 
+  void publishPose(const Time &stamp, const std::string &frame_id,
+                   const HumanPose &pose);
+
   Time toMsg(const rclcpp::Time &stamp) const;
 
   std::string input_skeleton_topic_;
@@ -294,6 +475,8 @@ private:
   std::string joint_command_topic_;
 
   std::string collider_topic_;
+
+  std::string pose_topic_;
 
   std::string fallback_frame_id_;
 
@@ -307,33 +490,9 @@ private:
 
   double point_filter_reset_gap_sec_ = 0.5;
 
-  bool enable_neutral_calibration_ = true;
+  std::array<double, kNumJoints> last_target_{};
 
-  double startup_delay_sec_ = 5.0;
-
-  double neutral_calibration_duration_ = 10.0;
-
-  int64_t node_start_ns_ = 0;
-
-  std::optional<int64_t> calibration_start_ns_;
-
-  std::array<double, kNumJoints> calibration_linear_sum_{};
-
-  std::array<double, kNumJoints> calibration_sin_sum_{};
-
-  std::array<double, kNumJoints> calibration_cos_sum_{};
-
-  std::array<std::size_t, kNumJoints> calibration_sample_count_{};
-
-  std::array<double, kNumJoints> neutral_offset_{};
-
-  std::array<bool, kNumJoints> neutral_initialized_{};
-
-  std::array<double, kNumJoints> last_delta_{};
-
-  std::array<bool, kNumJoints> has_last_delta_{};
-
-  bool calibration_done_ = false;
+  std::array<bool, kNumJoints> has_last_target_{};
 
   std::optional<int64_t> last_angle_time_ns_;
 
@@ -363,25 +522,55 @@ private:
 
   double shin_radius_ = 0.065;
 
+  BodyFilterConfig filter_config_;
+
+  // Filters of the selected body.
   std::unique_ptr<RootRelativeBodyFilter> point_filter_;
 
   std::unique_ptr<CapsuleAnatomyFilter> capsule_filter_;
 
+  // Capsules of the selected body from its last usable observation.
+  std::vector<CapsuleData> selected_capsules_;
+
+  int64_t selected_capsules_ns_ = 0;
+
+  // The other bodies, by label_id.
+  std::unordered_map<int, BodyTrack> other_bodies_;
+
   std::optional<int> filtered_body_id_;
 
-  std::optional<int64_t> last_point_observation_ns_;
+  // Stamp of the last usable observation, or of the first message since the
+  // filters were reset while there has been none.
+  std::optional<int64_t> last_usable_observation_ns_;
+
+  std::optional<int64_t> last_heading_observation_ns_;
+
+  // The joint topic last carried q_home, not a mapped pose.
+  bool joints_at_home_ = true;
 
   std::unique_ptr<AngleFilter> angle_filter_;
+
+  std::unique_ptr<StickyBodySelector> body_selector_;
+
+  HeadingEstimator heading_estimator_;
+
+  std::unique_ptr<HeadingFilter> heading_filter_;
 
   std::optional<MappingResult> latest_result_;
 
   std::optional<int64_t> latest_result_time_ns_;
+
+  std::optional<ColliderResult> latest_colliders_;
+
+  std::optional<int64_t> latest_colliders_time_ns_;
 
   int64_t last_body_format_warn_ns_ = 0;
 
   rclcpp::Publisher<JointState>::SharedPtr joint_pub_;
 
   rclcpp::Publisher<CapsuleArray>::SharedPtr collider_pub_;
+
+  rclcpp::Publisher<PoseStamped>::SharedPtr pose_pub_;
 
   rclcpp::Subscription<ObjectsStamped>::SharedPtr skeleton_sub_;
 

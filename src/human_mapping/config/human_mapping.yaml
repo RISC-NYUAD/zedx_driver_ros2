@@ -1,16 +1,24 @@
 human_mapping_node:
   ros__parameters:
     input_skeleton_topic: "/zed_fusion/body_trk/skeletons"
-    joint_command_topic: "/human/joint_commands"
+    joint_command_topic: "/human/upper_body_targets"
     collider_topic: "/human/body_colliders"
+    pose_topic: "/human/pose"
     fallback_frame_id: "fusion_world"
 
     publish_rate_hz: 60.0
     stale_timeout_sec: 1.0
     min_confidence: 30.0
-    # BODY_18 and BODY_34 use the same anatomical capsule segments. Joint
-    # angle commands remain at their home pose unless the input is BODY_38.
+    # BODY_18, BODY_34 and BODY_38 give the same capsule segments and the same
+    # joint angles; only the hand mapping needs BODY_38. BODY_18 has no pelvis
+    # keypoint: it is the midpoint of the hips, and while a hip is hidden the
+    # neck carries the body and the waist targets hold.
     require_body_38: false
+    # The selected body is kept until it leaves the message, stops giving a
+    # usable skeleton, or another body has had this much more confidence for
+    # this many messages in a row.
+    selection_switch_margin: 10.0
+    selection_switch_frames: 30
 
     # Filter one shared pelvis/root motion and express every other point
     # relative to it. SEARCHING observations predict the root from the last
@@ -27,13 +35,24 @@ human_mapping_node:
     point_prediction_timeout_sec: 0.50
     point_filter_reset_gap_sec: 0.50
     capsule_max_length_change_fraction: 0.50
+    # How long a capsule is kept without a measurement. It also holds all the
+    # capsules of a body that is missing from the skeleton messages.
     capsule_missing_hold_sec: 0.25
     angle_ema_alpha: 0.25
     angle_max_rate_deg: 100.0
+    # Smoothing of the heading in pose_topic, per skeleton message.
+    heading_ema_alpha: 0.25
+    # A pelvis this far from the filtered one, or a heading this far from the
+    # filtered one, is not followed as a movement. After jump_confirm_frames
+    # such messages in a row (a single outlier is ignored) the filters restart
+    # there and pose_topic steps in one message. A consumer that re-anchors on
+    # position jumps needs a threshold no larger than root_jump_distance_m;
+    # the G1 mimic mode uses 0.5 m. It tracks the heading as it is, so a
+    # confirmed heading jump turns the robot.
+    root_jump_distance_m: 0.5
+    heading_jump_deg: 60.0
+    jump_confirm_frames: 5
 
-    enable_neutral_calibration: true
-    startup_delay_sec: 5.0
-    neutral_calibration_duration: 10.0
 
     joint_names:
       - waist_yaw_joint
@@ -50,7 +69,16 @@ human_mapping_node:
     q_home: [0.0, 0.0, 0.0, 0.35, 0.18, 0.0, 0.87, 0.35, -0.18, 0.0, 0.87]
     signs: [1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, -1.0, 1.0, -1.0]
     gains: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-    bias: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    # target = signs * gains * measured angle + bias, clamped to q_min..q_max.
+    # The robot copies the human's angles as measured; no pose of the human
+    # is a reference. bias is the robot's angle where the measured angle is
+    # zero: 1.385 at the elbows, whose measured angle is the bend from a
+    # straight arm while the G1's elbow is 0 with the forearm forward, and a
+    # few hundredths at the shoulders, whose shoulder-to-elbow line is not
+    # quite vertical at 0. Taken from the G1's own skeleton (g1_human's
+    # keypoints at all joints 0). q_home is only what is published while
+    # nobody is tracked; the targets leave it at angle_max_rate_deg.
+    bias: [0.0, 0.0, 0.0, 0.086, -0.034, -0.013, 1.385, 0.086, 0.034, 0.013, 1.385]
     q_min: [-2.094, -0.416, -0.416, -2.471, -1.271, -2.094, -0.838, -2.471, -1.801, -2.094, -0.838]
     q_max: [2.094, 0.416, 0.416, 2.136, 1.801, 2.094, 1.676, 2.136, 1.271, 2.094, 1.676]
 
