@@ -1,0 +1,17 @@
+/**:
+  ros__parameters:
+    input_mode: live
+    enable_apriltag_fusion: false
+    fusion_config_path: ""
+    camera_names: ['zed']
+    camera_serials: [0]
+    stream_ports: [30000]
+    camera_resolution: HD720
+    camera_fps: 60
+    fusion_publish_rate_hz: 60.0
+    camera_body_fallback_minimum_cameras: 1
+    body_model: HUMAN_BODY_ACCURATE
+    body_format: BODY_38
+    body_fitting_enabled: true
+    depth_mode: NEURAL_PLUS
+    single_body_bridge_max_speed_mps: 0.0

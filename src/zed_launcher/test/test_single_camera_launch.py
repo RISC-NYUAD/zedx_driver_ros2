@@ -120,23 +120,38 @@ def test_selection_validates_unselected_entries(tmp_path):
 
 
 def test_launch_contract_is_single_camera_fusion_with_canonical_overlay():
+    import yaml
+
     source = LAUNCH_PATH.read_text(encoding="utf-8")
 
-    assert "body_tracking.launch.xml" in source
-    assert '"fusion_minimum_allowed_cameras": "1"' in source
-    assert '"camera_body_fallback_minimum_cameras": "1"' in source
-    assert '"publish_per_camera_skeletons": "false"' in source
-    assert '"sender_tracking_enabled": "false"' in source
-    assert '"body_fitting_enabled": "true"' in source
-    assert 'default_value="HUMAN_BODY_ACCURATE"' in source
-    assert 'default_value="NEURAL"' in source
-    assert 'default_value="65.0"' in source
-    assert 'default_value="0.1"' in source
+    assert "body_tracking.yaml" in source
+    assert "body_tracking_single_camera.yaml" in source
     assert "SetRemap" in source
     assert (
         "/zed_fusion/zed_node/rgb/color/rect/body_tracking_overlay"
         in source
     )
+
+    base = yaml.safe_load(
+        (PACKAGE_ROOT / "config" / "body_tracking.yaml").read_text(
+            encoding="utf-8"
+        )
+    )["/**"]["ros__parameters"]
+    single = yaml.safe_load(
+        (
+            PACKAGE_ROOT / "config" / "body_tracking_single_camera.yaml"
+        ).read_text(encoding="utf-8")
+    )["/**"]["ros__parameters"]
+
+    assert single["fusion_minimum_allowed_cameras"] == 1
+    assert single["camera_body_fallback_minimum_cameras"] == 1
+    assert single["publish_per_camera_skeletons"] is False
+    assert single["sender_tracking_enabled"] is False
+    assert single["body_fitting_enabled"] is True
+    assert base["body_model"] == "HUMAN_BODY_ACCURATE"
+    assert base["depth_mode"] == "NEURAL"
+    assert base["confidence_threshold"] == 65.0
+    assert base["fusion_skeleton_smoothing"] == 0.1
 
     rviz = RVIZ_PATH.read_text(encoding="utf-8")
     assert "/zed_fusion/body_trk/skeletons" in rviz

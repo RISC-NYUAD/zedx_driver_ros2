@@ -33,7 +33,7 @@ find_package(ZED REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 
 install(
-  DIRECTORY launch calibration rviz
+  DIRECTORY config launch calibration rviz
   DESTINATION share/${PROJECT_NAME}
 )
 

@@ -1,0 +1,27 @@
+<launch>
+  <arg name="debug" default="false" />
+  <arg name="rviz" default="false" />
+
+  <group>
+    <set_remap
+      from="/zed/zed_node/rgb/color/rect/body_tracking_overlay"
+      to="/zed_fusion/zed_node/rgb/color/rect/body_tracking_overlay"
+    />
+    <node pkg="zed_launcher" exec="body_tracking_node" output="screen">
+      <param from="$(find-pkg-share zed_launcher)/config/body_tracking.yaml" />
+      <param from="$(find-pkg-share zed_launcher)/config/zed.yaml" />
+      <param name="publish_overlay_images" value="$(var debug)" />
+      <param name="publish_per_camera_skeletons" value="$(var debug)" />
+      <param name="publish_debug_images" value="$(var debug)" />
+    </node>
+  </group>
+
+  <node
+    if="$(var rviz)"
+    pkg="rviz2"
+    exec="rviz2"
+    name="rviz2"
+    output="screen"
+    args="-d $(find-pkg-share zed_launcher)/rviz/body_fusion_single_camera.rviz"
+  />
+</launch>

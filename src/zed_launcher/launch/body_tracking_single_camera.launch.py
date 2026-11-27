@@ -1,13 +1,10 @@
-"""Launch body tracking and AprilTag processing for one calibrated ZED camera."""
-
 import json
+import os
 from pathlib import Path
 from typing import NamedTuple
 
 
 class CameraSelection(NamedTuple):
-    """The physical camera selected by its ordered calibration index."""
-
     camera_id: int
     name: str
     serial_number: int
@@ -22,8 +19,6 @@ _FUSED_OVERLAY_TOPIC = (
 
 
 def load_camera_selection(calibration_path, camera_id):
-    """Load one camera serial from the ordered ZED Fusion calibration."""
-
     try:
         selected_id = int(camera_id)
     except (TypeError, ValueError) as exc:
@@ -57,8 +52,7 @@ def load_camera_selection(calibration_path, camera_id):
             serial_number = fusion_configuration["serial_number"]
         except (KeyError, TypeError) as exc:
             raise RuntimeError(
-                "Calibration camera "
-                f"{calibration_id} is missing "
+                f"Calibration camera {calibration_id} is missing "
                 "FusionConfiguration.serial_number"
             ) from exc
 
@@ -81,9 +75,8 @@ def load_camera_selection(calibration_path, camera_id):
             ) from exc
         if key_serial != serial_number:
             raise RuntimeError(
-                "Calibration camera "
-                f"{calibration_id} key {calibration_key} does not match "
-                f"serial {serial_number}"
+                f"Calibration camera {calibration_id} key {calibration_key} "
+                f"does not match serial {serial_number}"
             )
         if serial_number in seen_serials:
             raise RuntimeError(
@@ -100,137 +93,80 @@ def load_camera_selection(calibration_path, camera_id):
     )
 
 
-def _configure_camera(context):
-    from launch.actions import SetLaunchConfiguration
+def _launch_nodes(context):
+    from ament_index_python.packages import get_package_share_directory
+    from launch.actions import GroupAction
+    from launch.conditions import IfCondition
     from launch.substitutions import LaunchConfiguration
+    from launch_ros.actions import Node, SetRemap
 
-    calibration_path = LaunchConfiguration("fusion_config_path").perform(context)
+    package_share = Path(get_package_share_directory("zed_launcher"))
+    calibration_path = package_share / "calibration" / "zedx" / "calibration.json"
+    base_params = package_share / "config" / "body_tracking.yaml"
+    single_params = package_share / "config" / "body_tracking_single_camera.yaml"
+    rviz_path = package_share / "rviz" / "body_fusion_single_camera.rviz"
+
     selection = load_camera_selection(
         calibration_path, LaunchConfiguration("camera_id").perform(context)
     )
-
+    debug = LaunchConfiguration("debug").perform(context).strip().lower() in (
+        "true",
+        "1",
+    )
     physical_overlay_topic = (
         f"/{selection.name}/zed_node/rgb/color/rect/body_tracking_overlay"
     )
 
     return [
-        SetLaunchConfiguration(
-            "selected_camera_names", f"['{selection.name}']"
+        GroupAction(
+            scoped=True,
+            actions=[
+                SetRemap(
+                    src=physical_overlay_topic,
+                    dst=_FUSED_OVERLAY_TOPIC,
+                ),
+                Node(
+                    package="zed_launcher",
+                    executable="body_tracking_node",
+                    output="screen",
+                    parameters=[
+                        str(base_params),
+                        str(single_params),
+                        {
+                            "stream_address": os.environ.get(
+                                "ZED_BOX_IP", "127.0.0.1"
+                            ),
+                            "fusion_config_path": str(calibration_path),
+                            "camera_names": [selection.name],
+                            "camera_serials": [selection.serial_number],
+                            "stream_ports": [selection.stream_port],
+                            "publish_overlay_images": debug,
+                            "publish_debug_images": debug,
+                        },
+                    ],
+                ),
+            ],
         ),
-        SetLaunchConfiguration(
-            "selected_camera_serials", f"[{selection.serial_number}]"
-        ),
-        SetLaunchConfiguration(
-            "selected_stream_ports", f"[{selection.stream_port}]"
-        ),
-        SetLaunchConfiguration(
-            "selected_physical_overlay_topic", physical_overlay_topic
+        Node(
+            condition=IfCondition(LaunchConfiguration("rviz")),
+            package="rviz2",
+            executable="rviz2",
+            name="rviz2",
+            output="screen",
+            arguments=["-d", str(rviz_path)],
         ),
     ]
 
 
 def generate_launch_description():
-    from ament_index_python.packages import get_package_share_directory
     from launch import LaunchDescription
-    from launch.actions import (
-        DeclareLaunchArgument,
-        GroupAction,
-        IncludeLaunchDescription,
-        OpaqueFunction,
-    )
-    from launch.substitutions import LaunchConfiguration
-    from launch_ros.actions import SetRemap
-    from launch_xml.launch_description_sources import XMLLaunchDescriptionSource
-
-    package_share = Path(get_package_share_directory("zed_launcher"))
-    calibration_path = package_share / "calibration" / "zedx" / "calibration.json"
-    rviz_path = package_share / "rviz" / "body_fusion_single_camera.rviz"
-    body_tracking_launch = (
-        package_share / "launch" / "body_tracking.launch.xml"
-    )
+    from launch.actions import DeclareLaunchArgument, OpaqueFunction
 
     return LaunchDescription(
         [
-            DeclareLaunchArgument(
-                "camera_id",
-                default_value="0",
-                description=(
-                    "Ordered calibration camera: 0=left, 1=center, 2=right"
-                ),
-            ),
-            DeclareLaunchArgument(
-                "fusion_config_path",
-                default_value=str(calibration_path),
-                description="ZED Fusion calibration JSON",
-            ),
-            DeclareLaunchArgument(
-                "rviz_config",
-                default_value=str(rviz_path),
-                description="RViz configuration used when rviz:=true",
-            ),
-            DeclareLaunchArgument(
-                "body_model",
-                default_value="HUMAN_BODY_ACCURATE",
-                description="Single-camera body detector quality profile",
-            ),
-            DeclareLaunchArgument(
-                "depth_mode",
-                default_value="NEURAL",
-                description="Single-camera stereo depth quality profile",
-            ),
-            DeclareLaunchArgument(
-                "confidence_threshold",
-                default_value="65.0",
-                description="Minimum SDK body detection confidence",
-            ),
-            DeclareLaunchArgument(
-                "fusion_skeleton_smoothing",
-                default_value="0.1",
-                description="SDK Fusion fitted-skeleton smoothing",
-            ),
-            OpaqueFunction(function=_configure_camera),
-            GroupAction(
-                scoped=True,
-                actions=[
-                    SetRemap(
-                        src=LaunchConfiguration(
-                            "selected_physical_overlay_topic"
-                        ),
-                        dst=_FUSED_OVERLAY_TOPIC,
-                    ),
-                    IncludeLaunchDescription(
-                        XMLLaunchDescriptionSource(str(body_tracking_launch)),
-                        launch_arguments={
-                            "camera_names": LaunchConfiguration(
-                                "selected_camera_names"
-                            ),
-                            "camera_serials": LaunchConfiguration(
-                                "selected_camera_serials"
-                            ),
-                            "stream_ports": LaunchConfiguration(
-                                "selected_stream_ports"
-                            ),
-                            "fusion_config_path": LaunchConfiguration(
-                                "fusion_config_path"
-                            ),
-                            "fusion_minimum_allowed_cameras": "1",
-                            "camera_body_fallback_minimum_cameras": "1",
-                            "publish_per_camera_skeletons": "false",
-                            "sender_tracking_enabled": "false",
-                            "fusion_tracking_enabled": "true",
-                            "body_fitting_enabled": "true",
-                            "rviz_config": LaunchConfiguration("rviz_config"),
-                            "body_model": LaunchConfiguration("body_model"),
-                            "depth_mode": LaunchConfiguration("depth_mode"),
-                            "confidence_threshold": LaunchConfiguration(
-                                "confidence_threshold"
-                            ),
-                            "fusion_skeleton_smoothing": LaunchConfiguration(
-                                "fusion_skeleton_smoothing"
-                            ),
-                        }.items(),
-                    ),
-                ],
-            ),
+            DeclareLaunchArgument("camera_id", default_value="0"),
+            DeclareLaunchArgument("debug", default_value="false"),
+            DeclareLaunchArgument("rviz", default_value="false"),
+            OpaqueFunction(function=_launch_nodes),
         ]
     )
