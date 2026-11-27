@@ -47,10 +47,10 @@
   <!-- Publishes a skeleton overlay image and the raw skeletons per camera. -->
   <arg name="debug" default="false" />
   <arg name="camera_resolution" default="HD720" />
-  <arg name="camera_fps" default="30" />
+  <arg name="camera_fps" default="60" />
   <!-- Match camera_fps. At VGA@100, calling Fusion faster than 60 Hz lowered
        the output rate. -->
-  <arg name="fusion_publish_rate_hz" default="30.0" />
+  <arg name="fusion_publish_rate_hz" default="60.0" />
   <!-- The camera's frame is <name>_left_camera_optical_frame and its debug
        topics are under /<name>. Serial 0 takes the one ZED plugged in; with
        several connected, give the serial (ZED_Explorer -a lists them).
