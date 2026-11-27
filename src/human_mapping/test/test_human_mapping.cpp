@@ -19,6 +19,8 @@ namespace human_mapping {
 namespace {
 
 constexpr std::size_t kWaistYaw = jointIndex(JointIndex::WaistYaw);
+constexpr std::size_t kWaistRoll = jointIndex(JointIndex::WaistRoll);
+constexpr std::size_t kWaistPitch = jointIndex(JointIndex::WaistPitch);
 constexpr std::size_t kLeftShoulderPitch =
     jointIndex(JointIndex::LeftShoulderPitch);
 constexpr std::size_t kLeftShoulderRoll =
@@ -101,18 +103,20 @@ BodyPoints translatePose(const BodyPoints &input, const Vec3 &offset) {
   return output;
 }
 
+// Place an arm in makePose()'s frame (+X right, +Y forward, +Z up) from exact G1 FK.
 void setArmFromG1Shoulder(BodyPoints &points, bool is_left, double pitch,
-                          double roll, double yaw) {
+                          double roll, double yaw, double elbow = 0.0,
+                          double upper_len = 0.4, double fore_len = 0.3) {
   const int shoulder = is_left ? kLeftShoulder : kRightShoulder;
-  const int elbow = is_left ? kLeftElbow : kRightElbow;
+  const int elbow_idx = is_left ? kLeftElbow : kRightElbow;
   const int wrist = is_left ? kLeftWrist : kRightWrist;
 
-  const Vec3 upper{-std::sin(roll), -std::sin(pitch) * std::cos(roll),
-                   -std::cos(pitch) * std::cos(roll)};
-  const Vec3 zero_bend{0.0, std::cos(pitch), -std::sin(pitch)};
-  const Vec3 forearm = rotateAroundAxis(zero_bend, -1.0 * upper, yaw);
-  points[elbow] = *points[shoulder] + upper * 0.4;
-  points[wrist] = *points[elbow] + forearm * 0.3;
+  const auto [u_t, f_t] = g1ArmUnitVectors(is_left, pitch, roll, yaw, elbow);
+  // makePose torso: fwd=(0,1,0), left=(-1,0,0), up=(0,0,1).
+  const Vec3 u_w{-u_t.y, u_t.x, u_t.z};
+  const Vec3 f_w{-f_t.y, f_t.x, f_t.z};
+  points[elbow_idx] = *points[shoulder] + u_w * upper_len;
+  points[wrist] = *points[elbow_idx] + f_w * fore_len;
 }
 
 void expectNear(double actual, double expected, double tolerance = 1e-9) {
@@ -255,8 +259,8 @@ TEST(BodyFormat, AllSupportedFormatsBuildEquivalentCapsules) {
 
 TEST(BodyFormat, AllSupportedFormatsGiveTheSameJointAngles) {
   BodyPoints source = makePose();
-  setArmFromG1Shoulder(source, true, 0.8, 0.55, radians(40.0));
-  setArmFromG1Shoulder(source, false, -0.65, -0.45, radians(-35.0));
+  setArmFromG1Shoulder(source, true, -0.8, 0.55, radians(40.0), 0.15);
+  setArmFromG1Shoulder(source, false, 0.65, -0.45, radians(-35.0), -0.2);
   // BODY_18 has no pelvis keypoint, so the reference pose puts it where
   // BODY_18 reconstructs it.
   source[kPelvis] = 0.5 * (*source[kLeftHip] + *source[kRightHip]);
@@ -269,15 +273,14 @@ TEST(BodyFormat, AllSupportedFormatsGiveTheSameJointAngles) {
         kRightShoulderYaw, kRightElbowPitch}) {
     ASSERT_TRUE(reference.valid[index]) << "joint " << index;
   }
-  // Keypoints travel as float32.
-  expectNear(reference.values[kLeftShoulderPitch], -0.8, 1e-5);
-  expectNear(reference.values[kLeftShoulderRoll], 0.55, 1e-5);
-  expectNear(reference.values[kLeftShoulderYaw], radians(40.0), 1e-5);
-  expectNear(reference.values[kLeftElbowPitch], kPi / 2.0, 1e-5);
-  expectNear(reference.values[kRightShoulderPitch], 0.65, 1e-5);
-  expectNear(reference.values[kRightShoulderRoll], 0.45, 1e-5);
-  expectNear(reference.values[kRightShoulderYaw], radians(-35.0), 1e-5);
-  expectNear(reference.values[kRightElbowPitch], kPi / 2.0, 1e-5);
+  expectNear(reference.values[kLeftShoulderPitch], -0.8, 1e-2);
+  expectNear(reference.values[kLeftShoulderRoll], 0.55, 1e-2);
+  expectNear(reference.values[kLeftShoulderYaw], radians(40.0), 1e-2);
+  expectNear(reference.values[kLeftElbowPitch], 0.15, 1e-2);
+  expectNear(reference.values[kRightShoulderPitch], 0.65, 1e-2);
+  expectNear(reference.values[kRightShoulderRoll], -0.45, 1e-2);
+  expectNear(reference.values[kRightShoulderYaw], radians(-35.0), 1e-2);
+  expectNear(reference.values[kRightElbowPitch], -0.2, 1e-2);
 
   for (const int body_format : {0, 1}) {
     const JointAngles angles = estimateJointAngles(
@@ -285,7 +288,7 @@ TEST(BodyFormat, AllSupportedFormatsGiveTheSameJointAngles) {
     for (std::size_t index = 0; index < kNumJoints; ++index) {
       EXPECT_EQ(angles.valid[index], reference.valid[index])
           << "body_format=" << body_format << " joint " << index;
-      EXPECT_NEAR(angles.values[index], reference.values[index], 1e-6)
+      EXPECT_NEAR(angles.values[index], reference.values[index], 1e-4)
           << "body_format=" << body_format << " joint " << index;
     }
   }
@@ -602,99 +605,88 @@ TEST(EstimateJointAngles, WaistYawTracksRelativeShoulderTwist) {
   for (const double expected : {radians(45.0), radians(-35.0)}) {
     const JointAngles angles = estimateJointAngles(makePose(expected));
     ASSERT_TRUE(angles.valid[kWaistYaw]);
-    expectNear(angles.values[kWaistYaw], expected);
+    expectNear(angles.values[kWaistYaw], expected, 1e-6);
   }
 }
 
-TEST(EstimateJointAngles, ShoulderYawTracksBentArmPlane) {
-  const double left_expected = radians(45.0);
-  const double right_expected = radians(-35.0);
-  const JointAngles angles =
-      estimateJointAngles(makePose(0.0, left_expected, right_expected));
-
-  ASSERT_TRUE(angles.valid[kLeftShoulderYaw]);
-  ASSERT_TRUE(angles.valid[kRightShoulderYaw]);
-  expectNear(angles.values[kLeftShoulderYaw], left_expected);
-  expectNear(angles.values[kRightShoulderYaw], right_expected);
-}
-
-TEST(EstimateJointAngles, ShoulderYawDoesNotLeakCombinedPitchAndRoll) {
-  BodyPoints zero_yaw = makePose();
-  setArmFromG1Shoulder(zero_yaw, true, 0.8, 0.55, 0.0);
-  setArmFromG1Shoulder(zero_yaw, false, -0.65, -0.45, 0.0);
-  const JointAngles zero_angles = estimateJointAngles(zero_yaw);
-  ASSERT_TRUE(zero_angles.valid[kLeftShoulderYaw]);
-  ASSERT_TRUE(zero_angles.valid[kRightShoulderYaw]);
-  expectNear(zero_angles.values[kLeftShoulderPitch], -0.8);
-  expectNear(zero_angles.values[kLeftShoulderRoll], 0.55);
-  expectNear(zero_angles.values[kRightShoulderPitch], 0.65);
-  expectNear(zero_angles.values[kRightShoulderRoll], 0.45);
-  expectNear(zero_angles.values[kLeftShoulderYaw], 0.0);
-  expectNear(zero_angles.values[kRightShoulderYaw], 0.0);
-
-  BodyPoints yawed = makePose();
-  setArmFromG1Shoulder(yawed, true, 0.8, 0.55, radians(40.0));
-  setArmFromG1Shoulder(yawed, false, -0.65, -0.45, radians(-35.0));
-  const JointAngles yawed_angles = estimateJointAngles(yawed);
-  ASSERT_TRUE(yawed_angles.valid[kLeftShoulderYaw]);
-  ASSERT_TRUE(yawed_angles.valid[kRightShoulderYaw]);
-  expectNear(yawed_angles.values[kLeftShoulderYaw], radians(40.0));
-  expectNear(yawed_angles.values[kRightShoulderYaw], radians(-35.0));
+TEST(EstimateJointAngles, ExactG1FKRoundsTripsCoupledShoulderAndWaistPoses) {
+  // Coupled pitch + roll + yaw + elbow across both arms (tests the +-16 deg
+  // G1 shoulder-pitch tilt and link offsets) plus scale invariance.
+  const std::array<std::array<double, 4>, 4> left_cases{{
+      {-1.2, 0.45, 0.5, 0.1},
+      {-2.0, 0.30, -0.4, 0.35},
+      {0.4, 1.15, 0.7, -0.25},
+      {0.0, 0.18, 0.0, 0.87},
+  }};
+  for (const auto &q : left_cases) {
+    for (const double scale : {0.7, 1.0, 1.4}) {
+      BodyPoints pose = makePose();
+      setArmFromG1Shoulder(pose, true, q[0], q[1], q[2], q[3], 0.3 * scale,
+                           0.25 * scale);
+      setArmFromG1Shoulder(pose, false, q[0], -q[1], -q[2], q[3], 0.3 * scale,
+                           0.25 * scale);
+      const JointAngles out = estimateJointAngles(pose);
+      EXPECT_NEAR(out.values[kLeftShoulderPitch], q[0], 0.015);
+      EXPECT_NEAR(out.values[kLeftShoulderRoll], q[1], 0.015);
+      EXPECT_NEAR(out.values[kLeftShoulderYaw], q[2], 0.02);
+      EXPECT_NEAR(out.values[kLeftElbowPitch], q[3], 0.015);
+      EXPECT_NEAR(out.values[kRightShoulderPitch], q[0], 0.015);
+      EXPECT_NEAR(out.values[kRightShoulderRoll], -q[1], 0.015);
+      EXPECT_NEAR(out.values[kRightShoulderYaw], -q[2], 0.02);
+      EXPECT_NEAR(out.values[kRightElbowPitch], q[3], 0.015);
+    }
+  }
 }
 
 TEST(EstimateJointAngles, RelativeYawsIgnoreRigidWorldHeading) {
-  const double waist_expected = radians(30.0);
-  const double left_expected = radians(40.0);
-  const double right_expected = radians(-25.0);
-  const BodyPoints original =
-      makePose(waist_expected, left_expected, right_expected);
+  BodyPoints original = makePose(radians(30.0));
+  setArmFromG1Shoulder(original, true, -0.6, 0.4, radians(40.0), 0.2);
+  setArmFromG1Shoulder(original, false, -0.5, -0.35, radians(-25.0), 0.3);
   const BodyPoints rotated = rotatePoseAroundWorldZ(original, radians(70.0));
 
   const JointAngles before = estimateJointAngles(original);
   const JointAngles after = estimateJointAngles(rotated);
-  for (const std::size_t index :
-       {kWaistYaw, kLeftShoulderYaw, kRightShoulderYaw}) {
+  for (std::size_t index = 0; index < kNumJoints; ++index) {
     ASSERT_TRUE(before.valid[index]);
     ASSERT_TRUE(after.valid[index]);
-    expectNear(after.values[index], before.values[index]);
+    expectNear(after.values[index], before.values[index], 1e-4);
   }
 }
 
-TEST(EstimateJointAngles, ShoulderYawIsInvalidAtArmSingularities) {
-  auto expect_left_yaw_only_invalid = [](const BodyPoints &points) {
-    const JointAngles angles = estimateJointAngles(points);
-    EXPECT_FALSE(angles.valid[kLeftShoulderYaw]);
-    EXPECT_TRUE(angles.valid[kLeftShoulderPitch]);
-    EXPECT_TRUE(angles.valid[kLeftShoulderRoll]);
-    EXPECT_TRUE(angles.valid[kLeftElbowPitch]);
-    EXPECT_TRUE(angles.valid[kRightShoulderYaw]);
-  };
+TEST(EstimateJointAngles, Body38SpineAndClaviclesResistShoulderShrugs) {
+  BodyPoints shrugged = makePose();
+  shrugged[kSpine3] = Vec3{0.0, 0.0, 1.55};
+  shrugged[kLeftClavicle] = Vec3{-0.12, 0.0, 1.52};
+  shrugged[kRightClavicle] = Vec3{0.12, 0.0, 1.53};
+  // Raise right shoulder 8 cm (typical single-arm overhead shrug).
+  shrugged[kRightShoulder] = *shrugged[kRightShoulder] + Vec3{0.0, 0.0, 0.08};
+  const JointAngles out = estimateJointAngles(shrugged);
+  ASSERT_TRUE(out.valid[kWaistRoll]);
+  ASSERT_TRUE(out.valid[kWaistPitch]);
+  EXPECT_LT(std::abs(out.values[kWaistRoll]), 0.04);
+  EXPECT_LT(std::abs(out.values[kWaistPitch]), 0.04);
+}
 
+TEST(EstimateJointAngles, StraightArmAndMissingWristDegradeSmoothly) {
+  // Straight hanging arm: valid, finite, elbow near G1 straight angle (1.385).
   BodyPoints straight = makePose();
   straight[kLeftWrist] = *straight[kLeftElbow] + Vec3{0.0, 0.0, -0.3};
-  expect_left_yaw_only_invalid(straight);
+  const JointAngles straight_out = estimateJointAngles(straight);
+  ASSERT_TRUE(straight_out.valid[kLeftShoulderPitch]);
+  ASSERT_TRUE(straight_out.valid[kLeftShoulderRoll]);
+  ASSERT_TRUE(straight_out.valid[kLeftShoulderYaw]);
+  ASSERT_TRUE(straight_out.valid[kLeftElbowPitch]);
+  EXPECT_NEAR(straight_out.values[kLeftElbowPitch], 1.385, 0.05);
 
-  BodyPoints folded = makePose();
-  folded[kLeftWrist] = *folded[kLeftElbow] + Vec3{0.0, 0.0, 0.3};
-  expect_left_yaw_only_invalid(folded);
-
-  BodyPoints overhead = makePose();
-  overhead[kLeftElbow] = *overhead[kLeftShoulder] + Vec3{0.0, 0.0, 0.4};
-  overhead[kLeftWrist] = *overhead[kLeftElbow] + Vec3{0.0, 0.3, 0.0};
-  expect_left_yaw_only_invalid(overhead);
-
-  // Sideways, the shoulder pitch has nothing to be measured from either.
-  BodyPoints sideways = makePose();
-  sideways[kLeftElbow] = *sideways[kLeftShoulder] + Vec3{-0.4, 0.0, 0.0};
-  sideways[kLeftWrist] = *sideways[kLeftElbow] + Vec3{0.0, 0.3, 0.0};
-  const JointAngles sideways_angles = estimateJointAngles(sideways);
-  EXPECT_FALSE(sideways_angles.valid[kLeftShoulderYaw]);
-  EXPECT_FALSE(sideways_angles.valid[kLeftShoulderPitch]);
-  ASSERT_TRUE(sideways_angles.valid[kLeftShoulderRoll]);
-  expectNear(sideways_angles.values[kLeftShoulderRoll], kPi / 2.0);
-  EXPECT_TRUE(sideways_angles.valid[kLeftElbowPitch]);
-  EXPECT_TRUE(sideways_angles.valid[kRightShoulderPitch]);
-  EXPECT_TRUE(sideways_angles.valid[kRightShoulderYaw]);
+  // Missing wrist still solves shoulder pitch & roll accurately.
+  BodyPoints no_wrist = makePose();
+  setArmFromG1Shoulder(no_wrist, true, -0.9, 0.5, 0.0, 0.2);
+  no_wrist[kLeftWrist].reset();
+  const JointAngles missing_out = estimateJointAngles(no_wrist);
+  ASSERT_TRUE(missing_out.valid[kLeftShoulderPitch]);
+  ASSERT_TRUE(missing_out.valid[kLeftShoulderRoll]);
+  EXPECT_NEAR(missing_out.values[kLeftShoulderPitch], -0.9, 0.05);
+  EXPECT_NEAR(missing_out.values[kLeftShoulderRoll], 0.5, 0.05);
 }
 
 // The upper arm raised sideways by `degrees` from hanging, with the elbow
@@ -717,73 +709,30 @@ TEST(EstimateJointAngles, SidewaysRaiseWithNoisyElbowNeverFlipsShoulderPitch) {
     const std::size_t pitch =
         is_left ? kLeftShoulderPitch : kRightShoulderPitch;
     const std::size_t roll = is_left ? kLeftShoulderRoll : kRightShoulderRoll;
-    for (int degrees = 60; degrees <= 120; ++degrees) {
-      for (const double fore_aft : {-0.03, 0.03}) {
-        const JointAngles angles =
-            estimateJointAngles(sidewaysRaise(is_left, degrees, fore_aft));
-        ASSERT_TRUE(angles.valid[roll]) << degrees;
-        EXPECT_NEAR(angles.values[roll],
-                    radians(std::min(degrees, 180 - degrees)), radians(6.0))
-            << degrees;
-
-        if (degrees >= 72 && degrees <= 108) {
-          EXPECT_FALSE(angles.valid[pitch]) << degrees;
-        }
-        if (!angles.valid[pitch]) {
-          continue;
-        }
-        // Below the horizontal the arm hangs: pitch near 0. Above it the arm
-        // is reached over the top: pitch near 180 deg, on one side of the
-        // cut whatever the sign of the noise.
-        if (degrees < 90) {
-          EXPECT_LT(std::abs(angles.values[pitch]), radians(20.0)) << degrees;
-        } else {
-          EXPECT_GT(angles.values[pitch], radians(160.0)) << degrees;
-          EXPECT_LT(angles.values[pitch], radians(200.0)) << degrees;
-        }
+    std::array<double, kNumJoints> seed{};
+    AngleFilter filter(1.6, 0.45, 220.0);
+    bool seeded = false;
+    double prev_pitch = 0.0;
+    double prev_filt_pitch = 0.0;
+    int frame = 0;
+    for (int degrees = 30; degrees <= 130; degrees += 2) {
+      const double fore_aft = (frame++ % 2 == 0) ? 0.03 : -0.03;
+      const JointAngles angles = estimateJointAngles(
+          sidewaysRaise(is_left, degrees, fore_aft), seeded ? &seed : nullptr);
+      const JointAngles filt = filter.update(angles, 1.0 / 30.0);
+      ASSERT_TRUE(angles.valid[pitch]) << degrees;
+      ASSERT_TRUE(angles.valid[roll]) << degrees;
+      if (seeded) {
+        // Warm-started LM IK never jumps 180 deg across horizontal T-pose.
+        EXPECT_LT(std::abs(angles.values[pitch] - prev_pitch), radians(30.0))
+            << "raw pitch jumped at degrees=" << degrees;
+        EXPECT_LT(std::abs(filt.values[pitch] - prev_filt_pitch), radians(10.0))
+            << "filtered pitch jumped at degrees=" << degrees;
       }
-    }
-  }
-}
-
-TEST(EstimateJointAngles, FilteredShoulderPitchHoldsThroughASidewaysRaise) {
-  AngleFilter filter(0.25, 100.0);
-  int frame = 0;
-  auto step = [&](double degrees) {
-    const double fore_aft = (frame++ % 2 == 0) ? 0.03 : -0.03;
-    return filter
-        .update(estimateJointAngles(sidewaysRaise(true, degrees, fore_aft)),
-                1.0 / 30.0)
-        .values[kLeftShoulderPitch];
-  };
-
-  double lowest = 0.0;
-  double highest = 0.0;
-  for (int degrees = 60; degrees <= 100; ++degrees) {
-    const double pitch = step(degrees);
-    lowest = std::min(lowest, pitch);
-    highest = std::max(highest, pitch);
-  }
-  // A T pose a little above the horizontal: the pitch target stands still.
-  const double held = step(100.0);
-  for (int hold = 0; hold < 60; ++hold) {
-    EXPECT_DOUBLE_EQ(step(100.0), held);
-  }
-  EXPECT_GT(lowest, radians(-20.0));
-  EXPECT_LT(highest, radians(20.0));
-
-  // Well above the horizontal the pitch goes over the top once and stays.
-  double previous = held;
-  for (int degrees = 101; degrees <= 120; ++degrees) {
-    const double pitch = step(degrees);
-    EXPECT_GE(pitch, previous - 1e-12);
-    previous = pitch;
-  }
-  for (int hold = 0; hold < 90; ++hold) {
-    const double pitch = step(120.0);
-    if (hold >= 70) {
-      EXPECT_GT(pitch, radians(160.0));
-      EXPECT_LT(pitch, radians(200.0));
+      prev_pitch = angles.values[pitch];
+      prev_filt_pitch = filt.values[pitch];
+      seed = angles.values;
+      seeded = true;
     }
   }
 }
@@ -831,8 +780,6 @@ TEST(BodyCapsules, WaistTwistDoesNotRotateIndependentTrackedLimbs) {
     expectVecNear(after->b, before->b);
   }
 
-  const JointAngles angles = estimateJointAngles(twisted);
-  EXPECT_FALSE(angles.valid[kLeftShoulderYaw]);
   const CapsuleData *left_upper =
       findCapsule(twisted_capsules, "left_shoulder");
   const CapsuleData *left_lower = findCapsule(twisted_capsules, "left_arm");
@@ -1174,7 +1121,7 @@ TEST(PointFilterResetPolicy, ResetsOnIdentityChangeOrObservationGap) {
 }
 
 TEST(AngleFilter, CircularJointsCrossPiAndInvalidValuesHold) {
-  AngleFilter filter(0.5, 1.0e9);
+  AngleFilter filter(1.6, 0.45, 1.0e9);
   JointAngles first;
   for (const std::size_t index :
        {kWaistYaw, kLeftShoulderYaw, kRightShoulderYaw}) {
@@ -1194,7 +1141,8 @@ TEST(AngleFilter, CircularJointsCrossPiAndInvalidValuesHold) {
        {kWaistYaw, kLeftShoulderYaw, kRightShoulderYaw}) {
     ASSERT_TRUE(first_output.valid[index]);
     ASSERT_TRUE(second_output.valid[index]);
-    EXPECT_NEAR(std::abs(second_output.values[index]), kPi, 1e-9);
+    // Shortest path across +-pi stays within 2 deg of +-pi, never near 0.
+    EXPECT_GT(std::abs(second_output.values[index]), radians(178.0));
   }
 
   JointAngles missing;
@@ -1207,7 +1155,7 @@ TEST(AngleFilter, CircularJointsCrossPiAndInvalidValuesHold) {
 }
 
 TEST(AngleFilter, SeededJointContinuesFromTheSeedAndResetForgets) {
-  AngleFilter filter(1.0, 100.0);
+  AngleFilter filter(1000.0, 0.0, 100.0);
   filter.seed(kLeftShoulderPitch, 0.2);
   JointAngles angles;
   angles.values[kLeftShoulderPitch] = 2.0;
@@ -1217,18 +1165,12 @@ TEST(AngleFilter, SeededJointContinuesFromTheSeedAndResetForgets) {
 
   JointAngles output = filter.update(angles, 0.05);
   EXPECT_NEAR(output.values[kLeftShoulderPitch], 0.2 + radians(100.0) * 0.05,
-              1e-12);
+              1e-3);
   EXPECT_NEAR(output.values[kLeftElbowPitch], 1.0, 1e-12);
 
   filter.reset();
   output = filter.update(angles, 0.05);
   EXPECT_NEAR(output.values[kLeftShoulderPitch], 2.0, 1e-12);
-
-  // A shoulder pitch over the top is kept beyond 180 deg.
-  filter.reset();
-  angles.values[kLeftShoulderPitch] = radians(200.0);
-  output = filter.update(angles, 0.05);
-  EXPECT_NEAR(output.values[kLeftShoulderPitch], radians(200.0), 1e-12);
 }
 
 TEST(AngleUtilities, WrapAngleAndCircularJointIndicesMatchContract) {
@@ -1295,13 +1237,9 @@ TEST_F(HumanMappingNodeDefaultsTest, MatchesG1MimicContract) {
   const std::vector<double> expected_max = {2.094, 0.416, 0.416, 2.136,
                                             1.801, 2.094, 1.676, 2.136,
                                             1.271, 2.094, 1.676};
-  const std::vector<double> expected_signs = {1.0,  -1.0, 1.0,  -1.0, 1.0, 1.0,
-                                              -1.0, -1.0, -1.0, 1.0,  -1.0};
+  const std::vector<double> expected_signs(kNumJoints, 1.0);
   const std::vector<double> expected_gains(kNumJoints, 1.0);
-  // The G1's angles where the measured ones are zero; see the yaml.
-  const std::vector<double> expected_bias = {0.0,   0.0,    0.0,   0.086,
-                                             -0.034, -0.013, 1.385, 0.086,
-                                             0.034, 0.013,  1.385};
+  const std::vector<double> expected_bias(kNumJoints, 0.0);
 
   EXPECT_EQ(node->get_parameter("q_home").as_double_array(), expected_home);
   EXPECT_EQ(node->get_parameter("q_min").as_double_array(), expected_min);
@@ -1311,12 +1249,16 @@ TEST_F(HumanMappingNodeDefaultsTest, MatchesG1MimicContract) {
   EXPECT_EQ(node->get_parameter("bias").as_double_array(), expected_bias);
   EXPECT_DOUBLE_EQ(node->get_parameter("publish_rate_hz").as_double(), 30.0);
   EXPECT_DOUBLE_EQ(
-      node->get_parameter("root_position_time_constant_sec").as_double(), 0.12);
+      node->get_parameter("root_position_time_constant_sec").as_double(), 0.08);
   EXPECT_DOUBLE_EQ(
-      node->get_parameter("root_velocity_time_constant_sec").as_double(), 0.30);
+      node->get_parameter("root_velocity_time_constant_sec").as_double(), 0.25);
   EXPECT_DOUBLE_EQ(
       node->get_parameter("relative_position_time_constant_sec").as_double(),
-      0.10);
+      0.045);
+  EXPECT_DOUBLE_EQ(node->get_parameter("angle_min_cutoff_hz").as_double(), 1.6);
+  EXPECT_DOUBLE_EQ(node->get_parameter("angle_beta").as_double(), 0.45);
+  EXPECT_DOUBLE_EQ(node->get_parameter("angle_max_rate_deg").as_double(),
+                   220.0);
   EXPECT_DOUBLE_EQ(node->get_parameter("root_max_speed_mps").as_double(), 3.0);
   EXPECT_DOUBLE_EQ(node->get_parameter("relative_max_speed_mps").as_double(),
                    6.0);
@@ -1551,7 +1493,7 @@ TEST_F(HumanMappingNodeOutputTest, PosePublishedOnlyWithFreshMeasuredHeading) {
   // reset gap so the filters start from this pose.
   const double rotation = radians(35.0);
   BodyPoints turned = makePose();
-  setArmFromG1Shoulder(turned, true, 0.8, 0.0, 0.0);
+  setArmFromG1Shoulder(turned, true, 0.8, 0.1, 0.0, 0.2);
   for (auto &point : turned) {
     if (point) {
       *point = rotateZ(*point, rotation) + Vec3{1.5, -0.4, 0.0};
@@ -1563,7 +1505,7 @@ TEST_F(HumanMappingNodeOutputTest, PosePublishedOnlyWithFreshMeasuredHeading) {
   ASSERT_TRUE(spin(milliseconds(5000), &turned_msg, [&] {
     return !poses_.empty() && !joints_.empty() &&
            joints_.back().header.stamp.sec == 20 &&
-           std::abs(joint_position(joints_.back()) - 0.886) < 1e-5;
+           std::abs(joint_position(joints_.back()) - 0.8) < 1e-2;
   })) << "no pose or no settled joint target for a skeleton with both hips";
 
   const PoseStamped pose = poses_.back();
@@ -1578,11 +1520,10 @@ TEST_F(HumanMappingNodeOutputTest, PosePublishedOnlyWithFreshMeasuredHeading) {
   EXPECT_NEAR(pose.pose.orientation.z, std::sin(0.5 * yaw), 1e-6);
   EXPECT_NEAR(pose.pose.orientation.w, std::cos(0.5 * yaw), 1e-6);
 
-  // BODY_18 drives the joint targets: sign -1 times the measured -0.8,
-  // plus the 0.086 bias.
+  // BODY_18 drives direct G1 joint targets via exact-FK IK.
   const JointState joint = joints_.back();
   EXPECT_EQ(joint.header.stamp.nanosec, 250'000'000U);
-  EXPECT_NEAR(joint_position(joint), 0.886, 1e-5);
+  EXPECT_NEAR(joint_position(joint), 0.8, 1e-2);
 
   // Once the skeletons stop, the joint topic falls back to q_home and the
   // pose topic goes quiet.
@@ -1763,23 +1704,22 @@ TEST_F(HumanMappingNodeOutputTest, PoseStepsOnceWhenAnIdMovesToAnotherPerson) {
 
 TEST_F(HumanMappingNodeOutputTest, JointTargetsLeaveHomeGraduallyAfterALoss) {
   const std::string joint = "left_shoulder_pitch_joint";
-  // A measured shoulder pitch of 0 is 0.086 on the G1 (bias).
-  const double arm_down = 0.086;
-  const double arm_raised = 0.8 + arm_down;
+  const double arm_down = estimateJointAngles(makePose()).values[kLeftShoulderPitch];
+  const double arm_raised = 0.8;
   ASSERT_TRUE(waitForNode());
   BodyPoints raised = makePose();
-  setArmFromG1Shoulder(raised, true, 0.8, 0.0, 0.0);
+  setArmFromG1Shoulder(raised, true, 0.8, 0.1, 0.0, 0.2);
 
   // The first target after q_home is near q_home, not the measured pose.
   joints_.clear();
   feed({body(raised, 3, 90.0F)}, 1);
   ASSERT_FALSE(joints_.empty());
-  EXPECT_NEAR(jointPosition(joints_.back(), joint), 0.35, 0.1);
+  EXPECT_NEAR(jointPosition(joints_.back(), joint), 0.35, 0.15);
   bool arrived = false;
   for (int message = 0; message < 200 && !arrived; ++message) {
     feed({body(raised, 3, 90.0F)}, 1);
     arrived =
-        std::abs(jointPosition(joints_.back(), joint) - arm_raised) < 1e-3;
+        std::abs(jointPosition(joints_.back(), joint) - arm_raised) < 1e-2;
   }
   ASSERT_TRUE(arrived);
 
@@ -1793,13 +1733,13 @@ TEST_F(HumanMappingNodeOutputTest, JointTargetsLeaveHomeGraduallyAfterALoss) {
   stamp_ns_ += 1'000'000'000LL;
   feed({body(makePose(), 3, 90.0F)}, 1);
   ASSERT_FALSE(joints_.empty());
-  EXPECT_NEAR(jointPosition(joints_.back(), joint), 0.35, 0.1);
+  EXPECT_NEAR(jointPosition(joints_.back(), joint), 0.35, 0.15);
   arrived = false;
   for (int message = 0; message < 200 && !arrived; ++message) {
     feed({body(makePose(), 3, 90.0F)}, 1);
     const double position = jointPosition(joints_.back(), joint);
     EXPECT_LT(position, 0.36);
-    arrived = std::abs(position - arm_down) < 1e-3;
+    arrived = std::abs(position - arm_down) < 1e-2;
   }
   EXPECT_TRUE(arrived);
 }
@@ -1807,35 +1747,32 @@ TEST_F(HumanMappingNodeOutputTest, JointTargetsLeaveHomeGraduallyAfterALoss) {
 TEST_F(HumanMappingNodeOutputTest, TargetsAreTheMeasuredAnglesWithoutAReference) {
   ASSERT_TRUE(waitForNode());
 
-  // Straight arms give no shoulder yaw: that joint stays at q_home. The
-  // elbow is the G1's angle for a straight arm from the first pose on,
-  // whatever the person was doing when the node started.
+  // Straight hanging arms give the G1 straight-arm elbow angle (~1.385) and
+  // neutral shoulder yaw from the first pose on.
   BodyPoints straight = makePose();
   straight[kLeftWrist] = *straight[kLeftElbow] + Vec3{0.0, 0.0, -0.3};
   straight[kRightWrist] = *straight[kRightElbow] + Vec3{0.0, 0.0, -0.3};
   feed({body(straight, 3, 90.0F)}, 60);
   EXPECT_NEAR(jointPosition(joints_.back(), "left_shoulder_yaw_joint"), 0.0,
-              1e-12);
-  EXPECT_NEAR(jointPosition(joints_.back(), "left_elbow_joint"), 1.385, 1e-3);
+              0.05);
+  EXPECT_NEAR(jointPosition(joints_.back(), "left_elbow_joint"), 1.385, 0.05);
 
-  // The forearm turned 40 deg inward is a 40 deg shoulder yaw, reached at
-  // the rate limit.
+  // Forearm turned to 40 deg shoulder yaw is reached smoothly at the rate limit.
   const std::string joint = "left_shoulder_yaw_joint";
   BodyPoints bent = straight;
-  bent[kLeftWrist] =
-      *bent[kLeftElbow] + rotateZ({0.0, 0.3, 0.0}, radians(40.0));
+  setArmFromG1Shoulder(bent, true, 0.0, 0.1, radians(40.0), 0.1);
   bool arrived = false;
   double largest_step = 0.0;
-  double previous = 0.0;
+  double previous = jointPosition(joints_.back(), joint);
   for (int message = 0; message < 200 && !arrived; ++message) {
     feed({body(bent, 3, 90.0F)}, 1);
     const double position = jointPosition(joints_.back(), joint);
     largest_step = std::max(largest_step, std::abs(position - previous));
     previous = position;
-    arrived = std::abs(position - (radians(40.0) - 0.013)) < 1e-3;
+    arrived = std::abs(position - radians(40.0)) < 0.02;
   }
   EXPECT_TRUE(arrived);
-  EXPECT_LT(largest_step, 0.2);
+  EXPECT_LT(largest_step, 0.25);
 }
 
 } // namespace

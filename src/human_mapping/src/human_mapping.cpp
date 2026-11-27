@@ -30,22 +30,99 @@ constexpr std::array<const char *, 9> kBodyCapsuleNames = {
     "left_thigh", "right_thigh", "left_shin", "right_shin",
 };
 
-constexpr double kMinShoulderYawFlex = 20.0 * kPi / 180.0;
-constexpr double kMaxShoulderYawFlex = 160.0 * kPi / 180.0;
-constexpr double kOverheadSingularity = 15.0 * kPi / 180.0;
-constexpr double kShoulderEulerMinCondition = 0.1;
-// A raised arm this close to the shoulder line has no measurable shoulder
-// pitch: the pitch is the direction of what is left of the upper arm after
-// its sideways part is taken out, a few centimetres of keypoint noise.
-constexpr double kSidewaysArmSingularity = 20.0 * kPi / 180.0;
-// Middle of the shoulder pitch range that is reported, see shoulderPitch.
-constexpr double kShoulderPitchCentre = 30.0 * kPi / 180.0;
+constexpr double kMinUpperArmM = 0.10;
+constexpr double kMaxUpperArmM = 0.65;
+constexpr double kMinForearmM = 0.08;
+constexpr double kMaxForearmM = 0.60;
 // Hips are about 0.2 m apart (0.13 m on a G1-shaped simulated human) and
 // shoulders 0.35 m. With centimetres of keypoint noise, a horizontal
 // projection shorter than this gives a heading that is wrong by tens of
 // degrees: the line is nearly vertical, or a person seen side-on has both
 // points detected in almost the same place.
 constexpr double kMinHeadingBaselineM = 0.08;
+
+struct Mat3 {
+  double m[3][3];
+};
+
+Mat3 matMul(const Mat3 &a, const Mat3 &b) {
+  Mat3 out{};
+  for (int i = 0; i < 3; ++i) {
+    for (int j = 0; j < 3; ++j) {
+      out.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j] +
+                    a.m[i][2] * b.m[2][j];
+    }
+  }
+  return out;
+}
+
+Vec3 matVec(const Mat3 &a, const Vec3 &v) {
+  return {a.m[0][0] * v.x + a.m[0][1] * v.y + a.m[0][2] * v.z,
+          a.m[1][0] * v.x + a.m[1][1] * v.y + a.m[1][2] * v.z,
+          a.m[2][0] * v.x + a.m[2][1] * v.y + a.m[2][2] * v.z};
+}
+
+Mat3 rotX(double a) {
+  const double c = std::cos(a);
+  const double s = std::sin(a);
+  return {{{1.0, 0.0, 0.0}, {0.0, c, -s}, {0.0, s, c}}};
+}
+
+Mat3 rotY(double a) {
+  const double c = std::cos(a);
+  const double s = std::sin(a);
+  return {{{c, 0.0, s}, {0.0, 1.0, 0.0}, {-s, 0.0, c}}};
+}
+
+Mat3 rotZ(double a) {
+  const double c = std::cos(a);
+  const double s = std::sin(a);
+  return {{{c, -s, 0.0}, {s, c, 0.0}, {0.0, 0.0, 1.0}}};
+}
+
+Mat3 rpyMat(double r, double p, double y) {
+  return matMul(rotZ(y), matMul(rotY(p), rotX(r)));
+}
+
+bool solve4x4(double a[4][4], double b[4], double x[4]) {
+  for (int col = 0; col < 4; ++col) {
+    int pivot = col;
+    double best = std::abs(a[col][col]);
+    for (int row = col + 1; row < 4; ++row) {
+      if (std::abs(a[row][col]) > best) {
+        best = std::abs(a[row][col]);
+        pivot = row;
+      }
+    }
+    if (!std::isfinite(best) || best < 1e-12) {
+      return false;
+    }
+    if (pivot != col) {
+      for (int k = col; k < 4; ++k) {
+        std::swap(a[col][k], a[pivot][k]);
+      }
+      std::swap(b[col], b[pivot]);
+    }
+    for (int row = col + 1; row < 4; ++row) {
+      const double factor = a[row][col] / a[col][col];
+      for (int k = col + 1; k < 4; ++k) {
+        a[row][k] -= factor * a[col][k];
+      }
+      b[row] -= factor * b[col];
+    }
+  }
+  for (int row = 3; row >= 0; --row) {
+    double sum = b[row];
+    for (int k = row + 1; k < 4; ++k) {
+      sum -= a[row][k] * x[k];
+    }
+    x[row] = sum / a[row][row];
+    if (!std::isfinite(x[row])) {
+      return false;
+    }
+  }
+  return true;
+}
 
 bool validPoint(const Vec3 &p) {
   return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) &&
@@ -62,6 +139,11 @@ double smoothingGain(double time_constant_sec, double dt_sec) {
   }
   dt_sec = std::clamp(dt_sec, 1e-3, 0.5);
   return 1.0 - std::exp(-dt_sec / time_constant_sec);
+}
+
+double oneEuroAlpha(double dt_sec, double cutoff_hz) {
+  const double r = 2.0 * kPi * cutoff_hz * dt_sec;
+  return r / (r + 1.0);
 }
 
 Vec3 limitVector(const Vec3 &value, double maximum_norm) {
@@ -85,94 +167,271 @@ Vec3 boundedStep(const Vec3 &step, double max_speed_mps, double max_step_m,
   return limitVector(step, std::min(speed_limit, max_step_m));
 }
 
-std::optional<double> angleBetween(const Vec3 &a, const Vec3 &b) {
-  const auto an = normalize(a);
-  const auto bn = normalize(b);
-  if (!an || !bn) {
-    return std::nullopt;
-  }
-  return std::acos(std::clamp(dot(*an, *bn), -1.0, 1.0));
-}
-
+// Right-handed torso basis matching G1 torso_link (+X forward, +Y left, +Z up).
 struct TorsoFrame {
-  Vec3 right;
   Vec3 forward;
+  Vec3 left;
   Vec3 up;
 };
 
-std::optional<TorsoFrame> buildTorsoFrame(const Vec3 &pelvis,
-                                          const Vec3 &left_shoulder,
-                                          const Vec3 &right_shoulder) {
-  const Vec3 shoulder_center = 0.5 * (left_shoulder + right_shoulder);
-  const auto torso_up = normalize(shoulder_center - pelvis);
+std::optional<TorsoFrame> buildTorsoFrame(const BodyPoints &points) {
+  if (!validPoint(points[kPelvis]) || !validPoint(points[kLeftShoulder]) ||
+      !validPoint(points[kRightShoulder])) {
+    return std::nullopt;
+  }
+
+  const Vec3 pelvis = *points[kPelvis];
+  const Vec3 l_sh = *points[kLeftShoulder];
+  const Vec3 r_sh = *points[kRightShoulder];
+
+  // Prefer rigid BODY_38/BODY_34 spine keypoints over shoulder midpoint so
+  // raising or shrugging one arm does not tilt the torso frame.
+  std::optional<Vec3> torso_up;
+  if (validPoint(points[kSpine3]) && norm(*points[kSpine3] - pelvis) >= 0.12) {
+    torso_up = normalize(*points[kSpine3] - pelvis);
+  } else if (validPoint(points[kSpine2]) &&
+             norm(*points[kSpine2] - pelvis) >= 0.12) {
+    torso_up = normalize(*points[kSpine2] - pelvis);
+  } else if (validPoint(points[kNeck]) &&
+             norm(*points[kNeck] - pelvis) >= 0.12) {
+    torso_up = normalize(*points[kNeck] - pelvis);
+  } else {
+    torso_up = normalize(0.5 * (l_sh + r_sh) - pelvis);
+  }
   if (!torso_up) {
     return std::nullopt;
   }
 
-  Vec3 shoulder_right = right_shoulder - left_shoulder;
-  shoulder_right =
-      shoulder_right - (*torso_up * dot(shoulder_right, *torso_up));
-  const auto torso_right = normalize(shoulder_right);
-  if (!torso_right) {
+  const auto shoulder_left = normalize(l_sh - r_sh);
+  if (!shoulder_left) {
+    return std::nullopt;
+  }
+  Vec3 raw_left = *shoulder_left;
+  if (validPoint(points[kLeftClavicle]) && validPoint(points[kRightClavicle]) &&
+      norm(*points[kLeftClavicle] - *points[kRightClavicle]) >= 0.06) {
+    if (const auto clav_left =
+            normalize(*points[kLeftClavicle] - *points[kRightClavicle])) {
+      raw_left = 0.65 * (*clav_left) + 0.35 * (*shoulder_left);
+    }
+  }
+  const auto torso_left =
+      normalize(raw_left - (*torso_up) * dot(raw_left, *torso_up));
+  if (!torso_left) {
     return std::nullopt;
   }
 
-  const auto torso_forward = normalize(cross(*torso_up, *torso_right));
+  const auto torso_forward = normalize(cross(*torso_left, *torso_up));
   if (!torso_forward) {
     return std::nullopt;
   }
 
-  return TorsoFrame{*torso_right, *torso_forward, *torso_up};
+  return TorsoFrame{*torso_forward, *torso_left, *torso_up};
 }
 
-Vec3 transposeMultiply(const TorsoFrame &frame, const Vec3 &v) {
-  return {dot(frame.right, v), dot(frame.forward, v), dot(frame.up, v)};
+Vec3 toTorsoFrame(const TorsoFrame &frame, const Vec3 &v) {
+  return {dot(frame.forward, v), dot(frame.left, v), dot(frame.up, v)};
 }
 
-std::optional<double> shoulderYaw(const TorsoFrame &frame,
-                                  const Vec3 &upper_arm, const Vec3 &forearm) {
-  const auto upper = normalize(upper_arm);
-  const auto lower = normalize(forearm);
-  const auto flex = angleBetween(upper_arm, forearm);
-  if (!upper || !lower || !flex || *flex < kMinShoulderYawFlex ||
-      *flex > kMaxShoulderYawFlex) {
-    return std::nullopt;
-  }
+struct ArmLimits {
+  std::array<double, 4> lo;
+  std::array<double, 4> hi;
+  std::array<double, 4> rest;
+};
 
-  const Vec3 arm_down = -1.0 * frame.up;
-  if (dot(arm_down, *upper) < -std::cos(kOverheadSingularity)) {
-    return std::nullopt;
+ArmLimits armLimits(bool is_left) {
+  if (is_left) {
+    return {{-2.471, -1.271, -2.094, -0.838},
+            {2.136, 1.801, 2.094, 1.676},
+            {0.0, 0.18, 0.0, 0.87}};
   }
-
-  // G1 applies shoulder pitch before roll, then yaw about the upper arm.
-  // Transport torso-forward with that same pitch/roll gauge so combined
-  // pitch and roll do not appear as a false shoulder-yaw rotation.
-  const Vec3 upper_t = transposeMultiply(frame, *upper);
-  const double pitch_plane_norm = std::hypot(upper_t.y, upper_t.z);
-  if (pitch_plane_norm < kShoulderEulerMinCondition) {
-    return std::nullopt;
-  }
-  const Vec3 zero_bend = (frame.forward * -upper_t.z + frame.up * upper_t.y) *
-                         (1.0 / pitch_plane_norm);
-  const auto zero_bend_n =
-      normalize(zero_bend - *upper * dot(zero_bend, *upper));
-  const auto actual_bend_n = normalize(*lower - *upper * dot(*lower, *upper));
-  if (!zero_bend_n || !actual_bend_n) {
-    return std::nullopt;
-  }
-
-  const Vec3 yaw_axis = -1.0 * *upper;
-  return std::atan2(dot(yaw_axis, cross(*zero_bend_n, *actual_bend_n)),
-                    dot(*zero_bend_n, *actual_bend_n));
+  return {{-2.471, -1.801, -2.094, -0.838},
+          {2.136, 1.271, 2.094, 1.676},
+          {0.0, -0.18, 0.0, 0.87}};
 }
 
-// Shoulder pitch in (-150, 210] deg, positive forward. The cut lies behind
-// and above the shoulder, where neither a human arm nor the G1 arm goes. At
-// +-180 deg it would lie straight overhead, and noise on a raised arm would
-// flip the target between the two ends of the joint range.
-double shoulderPitch(double forward, double down) {
-  return kShoulderPitchCentre +
-         wrapAngle(std::atan2(forward, down) - kShoulderPitchCentre);
+std::array<double, 4> clampArm(const std::array<double, 4> &q,
+                               const ArmLimits &lim) {
+  std::array<double, 4> out{};
+  for (int i = 0; i < 4; ++i) {
+    out[i] = std::clamp(q[i], lim.lo[i], lim.hi[i]);
+  }
+  return out;
+}
+
+double armGeomCost(bool is_left, const std::array<double, 4> &q,
+                   const Vec3 &u_des, const std::optional<Vec3> &f_des) {
+  const auto [u, f] = g1ArmUnitVectors(is_left, q[0], q[1], q[2], q[3]);
+  const Vec3 du = u - u_des;
+  double cost = dot(du, du);
+  if (f_des) {
+    const Vec3 df = f - *f_des;
+    cost += dot(df, df);
+  }
+  return cost;
+}
+
+std::array<double, 4> runArmLM(bool is_left, std::array<double, 4> q,
+                               const Vec3 &u_des,
+                               const std::optional<Vec3> &f_des,
+                               const ArmLimits &lim,
+                               const std::array<double, 4> *q_prev,
+                               int max_iters) {
+  // Tiny rest pull keeps straight-arm shoulder_yaw well-conditioned; continuity
+  // prevents branch flips across T-pose and overhead transitions.
+  constexpr std::array<double, 4> kWReg{2e-4, 2e-4, 2e-3, 2e-4};
+  constexpr std::array<double, 4> kWCont{0.040, 0.020, 0.030, 0.010};
+  constexpr double kFdEps = 1e-5;
+
+  auto total_cost = [&](const std::array<double, 4> &cand) {
+    double c = armGeomCost(is_left, cand, u_des, f_des);
+    for (int i = 0; i < 4; ++i) {
+      const double dr = cand[i] - lim.rest[i];
+      c += kWReg[i] * dr * dr;
+      if (q_prev) {
+        const double dp = cand[i] - (*q_prev)[i];
+        c += kWCont[i] * dp * dp;
+      }
+    }
+    return c;
+  };
+
+  q = clampArm(q, lim);
+  double cost = total_cost(q);
+  double lambda = 1e-3;
+
+  for (int iter = 0; iter < max_iters; ++iter) {
+    const auto [u0, f0] = g1ArmUnitVectors(is_left, q[0], q[1], q[2], q[3]);
+    double r[6] = {u0.x - u_des.x, u0.y - u_des.y, u0.z - u_des.z, 0.0, 0.0,
+                   0.0};
+    if (f_des) {
+      r[3] = f0.x - f_des->x;
+      r[4] = f0.y - f_des->y;
+      r[5] = f0.z - f_des->z;
+    }
+
+    double J[6][4]{};
+    for (int j = 0; j < 4; ++j) {
+      std::array<double, 4> qp = q;
+      std::array<double, 4> qm = q;
+      qp[j] += kFdEps;
+      qm[j] -= kFdEps;
+      const auto [up, fp] =
+          g1ArmUnitVectors(is_left, qp[0], qp[1], qp[2], qp[3]);
+      const auto [um, fm] =
+          g1ArmUnitVectors(is_left, qm[0], qm[1], qm[2], qm[3]);
+      const double inv = 0.5 / kFdEps;
+      J[0][j] = (up.x - um.x) * inv;
+      J[1][j] = (up.y - um.y) * inv;
+      J[2][j] = (up.z - um.z) * inv;
+      if (f_des) {
+        J[3][j] = (fp.x - fm.x) * inv;
+        J[4][j] = (fp.y - fm.y) * inv;
+        J[5][j] = (fp.z - fm.z) * inv;
+      }
+    }
+
+    double H[4][4]{};
+    double g[4]{};
+    const int rows = f_des ? 6 : 3;
+    for (int i = 0; i < 4; ++i) {
+      for (int j = 0; j < 4; ++j) {
+        double s = 0.0;
+        for (int k = 0; k < rows; ++k) {
+          s += J[k][i] * J[k][j];
+        }
+        H[i][j] = s;
+      }
+      double gi = 0.0;
+      for (int k = 0; k < rows; ++k) {
+        gi += J[k][i] * r[k];
+      }
+      H[i][i] += kWReg[i] + lambda;
+      gi += kWReg[i] * (q[i] - lim.rest[i]);
+      if (q_prev) {
+        H[i][i] += kWCont[i];
+        gi += kWCont[i] * (q[i] - (*q_prev)[i]);
+      }
+      g[i] = -gi;
+    }
+
+    double dq[4]{};
+    if (!solve4x4(H, g, dq)) {
+      lambda = std::min(1e3, lambda * 5.0);
+      continue;
+    }
+
+    std::array<double, 4> cand{};
+    double max_step = 0.0;
+    for (int i = 0; i < 4; ++i) {
+      cand[i] = std::clamp(q[i] + dq[i], lim.lo[i], lim.hi[i]);
+      max_step = std::max(max_step, std::abs(cand[i] - q[i]));
+    }
+    const double cand_cost = total_cost(cand);
+    if (cand_cost < cost) {
+      q = cand;
+      cost = cand_cost;
+      lambda = std::max(1e-6, lambda * 0.3);
+      if (max_step < 1e-6) {
+        break;
+      }
+    } else {
+      lambda = std::min(1e3, lambda * 5.0);
+      if (lambda >= 1e3) {
+        break;
+      }
+    }
+  }
+  return q;
+}
+
+std::array<double, 4> solveArmIK(bool is_left, const Vec3 &u_des,
+                                 const std::optional<Vec3> &f_des,
+                                 const std::array<double, 4> *q_prev) {
+  const ArmLimits lim = armLimits(is_left);
+  double q_e_init = 0.87;
+  if (f_des) {
+    const double flex = std::acos(std::clamp(dot(u_des, *f_des), -1.0, 1.0));
+    q_e_init = std::clamp(1.385 - flex, lim.lo[3], lim.hi[3]);
+  }
+  const double side = is_left ? 1.0 : -1.0;
+  const std::array<double, 4> analytical{
+      std::atan2(-u_des.x, -u_des.z),
+      std::asin(std::clamp(u_des.y, -1.0, 1.0)),
+      0.0,
+      q_e_init,
+  };
+
+  std::array<double, 4> best{};
+  double best_geom = 1e9;
+  if (q_prev) {
+    best = runArmLM(is_left, *q_prev, u_des, f_des, lim, q_prev, 12);
+    best_geom = armGeomCost(is_left, best, u_des, f_des);
+    if (best_geom <= 0.08) {
+      return best;
+    }
+  }
+
+  // Global multi-start when unseeded or warm solve is stuck in a local minimum.
+  const std::array<std::array<double, 4>, 4> seeds{{
+      analytical,
+      {-1.5, side * 0.35, 0.0, q_e_init},
+      {0.0, side * 1.2, 0.0, q_e_init},
+      {0.35, side * 0.18, 0.0, q_e_init},
+  }};
+  std::array<double, 4> global_best = best;
+  double global_geom = 1e9;
+  for (const auto &seed : seeds) {
+    const auto sol = runArmLM(is_left, seed, u_des, f_des, lim, nullptr, 18);
+    const double g = armGeomCost(is_left, sol, u_des, f_des);
+    if (g < global_geom) {
+      global_geom = g;
+      global_best = sol;
+    }
+  }
+  if (!q_prev || global_geom < 0.35 * best_geom) {
+    return global_best;
+  }
+  return best;
 }
 
 // Heading of a body whose left-to-right line runs between the two points.
@@ -396,10 +655,14 @@ BodyPoints canonicalBodyPoints(const Object &obj) {
 
   case SkeletonBodyFormat::Body34:
     copy(kPelvis, 0);
+    copy(kSpine1, 1);
+    copy(kSpine2, 2);
     copy(kNeck, 3);
+    copy(kLeftClavicle, 4);
     copy(kLeftShoulder, 5);
     copy(kLeftElbow, 6);
     copy(kLeftWrist, 7);
+    copy(kRightClavicle, 11);
     copy(kRightShoulder, 12);
     copy(kRightElbow, 13);
     copy(kRightWrist, 14);
@@ -424,7 +687,30 @@ BodyPoints canonicalBodyPoints(const Object &obj) {
   return points;
 }
 
-JointAngles estimateJointAngles(const BodyPoints &points) {
+std::pair<Vec3, Vec3> g1ArmUnitVectors(bool is_left, double shoulder_pitch,
+                                       double shoulder_roll,
+                                       double shoulder_yaw, double elbow) {
+  // Exact URDF link transforms matching g1_cbf/jax_kinematics.py.
+  const double s = is_left ? 1.0 : -1.0;
+  const Mat3 r_t_sp = rpyMat(s * 0.27931, 5.49e-5, -s * 1.9159e-4);
+  const Mat3 r_sp_sr = rotX(-s * 0.27925);
+  const Vec3 t_sr_sy{0.0, s * 0.00624, -0.1032};
+  const Vec3 t_sy_el{0.015783, 0.0, -0.080518};
+  const Vec3 t_el_wr{0.100, s * 0.00188791, -0.010};
+
+  const Mat3 r_sr =
+      matMul(matMul(r_t_sp, rotY(shoulder_pitch)),
+             matMul(r_sp_sr, rotX(shoulder_roll)));
+  const Mat3 r_sy = matMul(r_sr, rotZ(shoulder_yaw));
+  const Vec3 p_el = matVec(r_sr, t_sr_sy) + matVec(r_sy, t_sy_el);
+  const Mat3 r_el = matMul(r_sy, rotY(elbow));
+  return {normalizeOr(p_el, {0.0, 0.0, -1.0}),
+          normalizeOr(matVec(r_el, t_el_wr), {1.0, 0.0, 0.0})};
+}
+
+JointAngles estimateJointAngles(
+    const BodyPoints &points,
+    const std::array<double, kNumJoints> *q_seed) {
   JointAngles result;
   auto set = [&](std::size_t index, double value) {
     if (std::isfinite(value)) {
@@ -433,100 +719,83 @@ JointAngles estimateJointAngles(const BodyPoints &points) {
     }
   };
 
-  const Vec3 world_up{0.0, 0.0, 1.0};
-  if (validPoint(points[kLeftHip]) && validPoint(points[kRightHip]) &&
-      validPoint(points[kLeftShoulder]) && validPoint(points[kRightShoulder])) {
-    Vec3 hip_right = *points[kRightHip] - *points[kLeftHip];
-    Vec3 shoulder_right = *points[kRightShoulder] - *points[kLeftShoulder];
-    hip_right.z = 0.0;
-    shoulder_right.z = 0.0;
-    const auto hip_right_n = normalize(hip_right);
-    const auto shoulder_right_n = normalize(shoulder_right);
-    if (hip_right_n && shoulder_right_n) {
-      set(jointIndex(JointIndex::WaistYaw),
-          std::atan2(dot(world_up, cross(*hip_right_n, *shoulder_right_n)),
-                     dot(*hip_right_n, *shoulder_right_n)));
-    }
-  }
-
-  if (!validPoint(points[kPelvis]) || !validPoint(points[kLeftShoulder]) ||
-      !validPoint(points[kRightShoulder])) {
-    return result;
-  }
-
-  const Vec3 pelvis = *points[kPelvis];
-  const Vec3 left_shoulder = *points[kLeftShoulder];
-  const Vec3 right_shoulder = *points[kRightShoulder];
-  const auto torso_frame =
-      buildTorsoFrame(pelvis, left_shoulder, right_shoulder);
+  const auto torso_frame = buildTorsoFrame(points);
   if (!torso_frame) {
     return result;
   }
 
-  double torso_roll =
-      std::atan2(-dot(torso_frame->forward, cross(world_up, torso_frame->up)),
-                 dot(world_up, torso_frame->up));
-  if (torso_roll < -kPi / 2.0) {
-    torso_roll += kPi;
-  } else if (torso_roll > kPi / 2.0) {
-    torso_roll -= kPi;
-  }
-  set(jointIndex(JointIndex::WaistRoll), torso_roll);
-
-  double torso_pitch =
-      std::atan2(-dot(torso_frame->right, cross(world_up, torso_frame->up)),
-                 dot(world_up, torso_frame->up));
-  double best_pitch = torso_pitch;
-  for (const double candidate : {torso_pitch + kPi, torso_pitch - kPi}) {
-    if (std::abs(candidate) < std::abs(best_pitch)) {
-      best_pitch = candidate;
+  // Exact intrinsic Z-X-Y waist decomposition (waist_yaw -> waist_roll -> waist_pitch).
+  const Vec3 pelvis_up{0.0, 0.0, 1.0};
+  std::optional<Vec3> pelvis_left;
+  bool has_hip_yaw = false;
+  if (validPoint(points[kLeftHip]) && validPoint(points[kRightHip])) {
+    Vec3 hip_left = *points[kLeftHip] - *points[kRightHip];
+    hip_left.z = 0.0;
+    if (norm(hip_left) >= kMinHeadingBaselineM) {
+      pelvis_left = normalize(hip_left);
+      has_hip_yaw = pelvis_left.has_value();
     }
   }
-  set(jointIndex(JointIndex::WaistPitch), best_pitch);
+  if (!pelvis_left) {
+    Vec3 horiz_torso = torso_frame->left;
+    horiz_torso.z = 0.0;
+    pelvis_left = normalize(horiz_torso);
+  }
+  if (pelvis_left) {
+    if (const auto pelvis_fwd = normalize(cross(*pelvis_left, pelvis_up))) {
+      const double r01 = dot(*pelvis_fwd, torso_frame->left);
+      const double r11 = dot(*pelvis_left, torso_frame->left);
+      const double r20 = dot(pelvis_up, torso_frame->forward);
+      const double r21 = dot(pelvis_up, torso_frame->left);
+      const double r22 = dot(pelvis_up, torso_frame->up);
+      if (has_hip_yaw) {
+        set(jointIndex(JointIndex::WaistYaw), std::atan2(-r01, r11));
+      }
+      set(jointIndex(JointIndex::WaistRoll),
+          std::asin(std::clamp(r21, -1.0, 1.0)));
+      set(jointIndex(JointIndex::WaistPitch), std::atan2(-r20, r22));
+    }
+  }
 
   auto estimate_arm = [&](int shoulder_idx, int elbow_idx, int wrist_idx,
                           bool is_left) {
     if (!validPoint(points[elbow_idx])) {
       return;
     }
-
-    const Vec3 shoulder = *points[shoulder_idx];
-    const Vec3 upper = *points[elbow_idx] - shoulder;
-    const auto upper_n = normalize(upper);
-    if (!upper_n) {
+    const Vec3 upper = *points[elbow_idx] - *points[shoulder_idx];
+    const double upper_len = norm(upper);
+    if (!std::isfinite(upper_len) || upper_len < kMinUpperArmM ||
+        upper_len > kMaxUpperArmM) {
       return;
     }
+    const Vec3 u_des = toTorsoFrame(*torso_frame, upper * (1.0 / upper_len));
 
-    const Vec3 upper_t = transposeMultiply(*torso_frame, *upper_n);
-    const std::size_t pitch_idx =
-        jointIndex(is_left ? JointIndex::LeftShoulderPitch
-                           : JointIndex::RightShoulderPitch);
-    const std::size_t roll_idx = jointIndex(
-        is_left ? JointIndex::LeftShoulderRoll : JointIndex::RightShoulderRoll);
-    const double pitch_plane_norm = std::hypot(upper_t.y, upper_t.z);
-    set(roll_idx, is_left ? std::atan2(-upper_t.x, pitch_plane_norm)
-                          : std::atan2(upper_t.x, pitch_plane_norm));
-    // Roll alone carries an arm raised sideways. The pitch is left out there,
-    // so its last value is held.
-    if (pitch_plane_norm >= std::sin(kSidewaysArmSingularity)) {
-      set(pitch_idx, shoulderPitch(upper_t.y, -upper_t.z));
+    std::optional<Vec3> f_des;
+    if (validPoint(points[wrist_idx])) {
+      const Vec3 forearm = *points[wrist_idx] - *points[elbow_idx];
+      const double fore_len = norm(forearm);
+      if (std::isfinite(fore_len) && fore_len >= kMinForearmM &&
+          fore_len <= kMaxForearmM) {
+        f_des = toTorsoFrame(*torso_frame, forearm * (1.0 / fore_len));
+      }
     }
 
-    if (!validPoint(points[wrist_idx])) {
-      return;
+    const std::size_t base = jointIndex(
+        is_left ? JointIndex::LeftShoulderPitch : JointIndex::RightShoulderPitch);
+    std::array<double, 4> seed_buf{};
+    const std::array<double, 4> *arm_seed = nullptr;
+    if (q_seed) {
+      seed_buf = {(*q_seed)[base], (*q_seed)[base + 1], (*q_seed)[base + 2],
+                  (*q_seed)[base + 3]};
+      arm_seed = &seed_buf;
     }
 
-    const Vec3 forearm = *points[wrist_idx] - *points[elbow_idx];
-    const auto flex = angleBetween(upper, forearm);
-    if (flex) {
-      set(jointIndex(is_left ? JointIndex::LeftElbow : JointIndex::RightElbow),
-          *flex);
-    }
-    const auto yaw = shoulderYaw(*torso_frame, upper, forearm);
-    if (yaw) {
-      set(jointIndex(is_left ? JointIndex::LeftShoulderYaw
-                             : JointIndex::RightShoulderYaw),
-          *yaw);
+    const auto q_arm = solveArmIK(is_left, u_des, f_des, arm_seed);
+    set(base + 0, q_arm[0]);
+    set(base + 1, q_arm[1]);
+    if (f_des || arm_seed) {
+      set(base + 2, q_arm[2]);
+      set(base + 3, q_arm[3]);
     }
   };
 
@@ -1022,11 +1291,20 @@ bool shouldResetPointFilters(
          reset_gap_sec;
 }
 
-AngleFilter::AngleFilter(double alpha, double max_rate_deg)
-    : alpha_(alpha), max_rate_(max_rate_deg * kPi / 180.0) {
-  ema_.fill(0.0);
+AngleFilter::AngleFilter(double min_cutoff_hz, double beta,
+                         double max_rate_deg, double d_cutoff_hz)
+    : min_cutoff_hz_(min_cutoff_hz), beta_(beta), d_cutoff_hz_(d_cutoff_hz),
+      max_rate_(max_rate_deg * kPi / 180.0) {
+  if (!std::isfinite(min_cutoff_hz_) || min_cutoff_hz_ <= 0.0 ||
+      !std::isfinite(beta_) || beta_ < 0.0 || !std::isfinite(d_cutoff_hz_) ||
+      d_cutoff_hz_ <= 0.0 || !std::isfinite(max_rate_) || max_rate_ <= 0.0) {
+    throw std::invalid_argument(
+        "AngleFilter cutoffs and rate limit must be finite and valid");
+  }
+  filtered_.fill(0.0);
+  dx_filtered_.fill(0.0);
   prev_.fill(0.0);
-  has_ema_.fill(false);
+  has_filtered_.fill(false);
   has_prev_.fill(false);
 }
 
@@ -1041,15 +1319,24 @@ JointAngles AngleFilter::update(const JointAngles &angles, double dt) {
     }
 
     double y = angles.values[i];
-    if (has_ema_[i]) {
+    if (has_filtered_[i]) {
+      const double diff = isCircularJoint(i)
+                              ? wrapAngle(angles.values[i] - filtered_[i])
+                              : (angles.values[i] - filtered_[i]);
+      const double dx = diff / dt;
+      const double a_d = oneEuroAlpha(dt, d_cutoff_hz_);
+      dx_filtered_[i] = a_d * dx + (1.0 - a_d) * dx_filtered_[i];
+      const double cutoff = min_cutoff_hz_ + beta_ * std::abs(dx_filtered_[i]);
+      const double a = oneEuroAlpha(dt, cutoff);
+      y = filtered_[i] + a * diff;
       if (isCircularJoint(i)) {
-        y = wrapAngle(ema_[i] + alpha_ * wrapAngle(angles.values[i] - ema_[i]));
-      } else {
-        y = alpha_ * angles.values[i] + (1.0 - alpha_) * ema_[i];
+        y = wrapAngle(y);
       }
+    } else {
+      dx_filtered_[i] = 0.0;
     }
-    ema_[i] = y;
-    has_ema_[i] = true;
+    filtered_[i] = y;
+    has_filtered_[i] = true;
 
     if (has_prev_[i]) {
       const double max_step = max_rate_ * dt;
@@ -1069,14 +1356,16 @@ JointAngles AngleFilter::update(const JointAngles &angles, double dt) {
 }
 
 void AngleFilter::reset() {
-  has_ema_.fill(false);
+  dx_filtered_.fill(0.0);
+  has_filtered_.fill(false);
   has_prev_.fill(false);
 }
 
 void AngleFilter::seed(std::size_t index, double value) {
-  ema_[index] = value;
+  filtered_[index] = value;
+  dx_filtered_[index] = 0.0;
   prev_[index] = value;
-  has_ema_[index] = true;
+  has_filtered_[index] = true;
   has_prev_[index] = true;
 }
 
@@ -1101,11 +1390,11 @@ HumanMappingNode::HumanMappingNode(const rclcpp::NodeOptions &options)
       declare_parameter<int64_t>("selection_switch_frames", 30));
 
   const double root_position_time_constant_sec =
-      declare_parameter<double>("root_position_time_constant_sec", 0.12);
+      declare_parameter<double>("root_position_time_constant_sec", 0.08);
   const double root_velocity_time_constant_sec =
-      declare_parameter<double>("root_velocity_time_constant_sec", 0.30);
+      declare_parameter<double>("root_velocity_time_constant_sec", 0.25);
   const double relative_position_time_constant_sec =
-      declare_parameter<double>("relative_position_time_constant_sec", 0.10);
+      declare_parameter<double>("relative_position_time_constant_sec", 0.045);
   const double root_max_speed_mps =
       declare_parameter<double>("root_max_speed_mps", 3.0);
   const double relative_max_speed_mps =
@@ -1126,9 +1415,13 @@ HumanMappingNode::HumanMappingNode(const rclcpp::NodeOptions &options)
       declare_parameter<double>("capsule_max_length_change_fraction", 0.5);
   const double capsule_missing_hold_sec =
       declare_parameter<double>("capsule_missing_hold_sec", 0.25);
-  const double angle_alpha = declare_parameter<double>("angle_ema_alpha", 0.25);
+  const double angle_min_cutoff_hz =
+      declare_parameter<double>("angle_min_cutoff_hz", 1.6);
+  const double angle_beta = declare_parameter<double>("angle_beta", 0.45);
+  const double angle_d_cutoff_hz =
+      declare_parameter<double>("angle_d_cutoff_hz", 1.0);
   const double angle_max_rate_deg =
-      declare_parameter<double>("angle_max_rate_deg", 100.0);
+      declare_parameter<double>("angle_max_rate_deg", 220.0);
   const double heading_alpha =
       declare_parameter<double>("heading_ema_alpha", 0.25);
   const double root_jump_distance_m =
@@ -1145,8 +1438,8 @@ HumanMappingNode::HumanMappingNode(const rclcpp::NodeOptions &options)
                                          0.35, -0.18, 0.0, 0.87}),
                           "q_home");
   signs_ = vectorToArray(declare_parameter<std::vector<double>>(
-                             "signs", {1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0,
-                                       -1.0, -1.0, 1.0, -1.0}),
+                             "signs", {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                                       1.0, 1.0, 1.0}),
                          "signs");
   gains_ = vectorToArray(
       declare_parameter<std::vector<double>>(
@@ -1154,8 +1447,7 @@ HumanMappingNode::HumanMappingNode(const rclcpp::NodeOptions &options)
       "gains");
   bias_ = vectorToArray(
       declare_parameter<std::vector<double>>(
-          "bias", {0.0, 0.0, 0.0, 0.086, -0.034, -0.013, 1.385, 0.086, 0.034,
-                   0.013, 1.385}),
+          "bias", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}),
       "bias");
   q_min_ = vectorToArray(
       declare_parameter<std::vector<double>>(
@@ -1203,8 +1495,8 @@ HumanMappingNode::HumanMappingNode(const rclcpp::NodeOptions &options)
                                     capsule_missing_hold_sec};
   point_filter_ = makePointFilter();
   capsule_filter_ = makeCapsuleFilter();
-  angle_filter_ =
-      std::make_unique<AngleFilter>(angle_alpha, angle_max_rate_deg);
+  angle_filter_ = std::make_unique<AngleFilter>(
+      angle_min_cutoff_hz, angle_beta, angle_max_rate_deg, angle_d_cutoff_hz);
   body_selector_ = std::make_unique<StickyBodySelector>(
       selection_switch_margin, selection_switch_frames);
   heading_filter_ = std::make_unique<HeadingFilter>(
@@ -1212,6 +1504,8 @@ HumanMappingNode::HumanMappingNode(const rclcpp::NodeOptions &options)
 
   last_target_.fill(0.0);
   has_last_target_.fill(false);
+  ik_seed_ = q_home_;
+  has_ik_seed_ = false;
 
   rclcpp::QoS sensor_qos(rclcpp::KeepLast(1));
   sensor_qos.best_effort();
@@ -1276,11 +1570,19 @@ HumanMappingNode::updateSelectedBody(const Object &obj,
     capsule_filter_->reset();
     heading_filter_->reset();
     heading_estimator_.reset();
+    has_ik_seed_ = false;
   }
   JointAngles raw_angles;
   const bool estimate_angles = bodyFormatSupportsJointAngles(obj.body_format);
   if (estimate_angles) {
-    raw_angles = estimateJointAngles(points);
+    raw_angles =
+        estimateJointAngles(points, has_ik_seed_ ? &ik_seed_ : nullptr);
+    for (std::size_t i = 0; i < kNumJoints; ++i) {
+      if (raw_angles.valid[i]) {
+        ik_seed_[i] = raw_angles.values[i];
+        has_ik_seed_ = true;
+      }
+    }
   }
   auto capsules = capsule_filter_->update(buildCapsules(points),
                                           points[kPelvis], observation_ns);
@@ -1458,6 +1760,8 @@ void HumanMappingNode::restartAnglesFromHome() {
   angle_filter_->reset();
   last_angle_time_ns_.reset();
   has_last_target_.fill(false);
+  ik_seed_ = q_home_;
+  has_ik_seed_ = false;
   for (std::size_t i = 0; i < kNumJoints; ++i) {
     const double scale = signs_[i] * gains_[i];
     if (std::abs(scale) <= kEps) {
@@ -1558,6 +1862,7 @@ void HumanMappingNode::resetBodyFilters() {
   heading_filter_->reset();
   heading_estimator_.reset();
   last_heading_observation_ns_.reset();
+  has_ik_seed_ = false;
 }
 
 double HumanMappingNode::angleDt(int64_t now_ns) {

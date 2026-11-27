@@ -23,9 +23,9 @@ human_mapping_node:
     # Filter one shared pelvis/root motion and express every other point
     # relative to it. SEARCHING observations predict the root from the last
     # measured velocity instead of accepting SDK-translated ghost keypoints.
-    root_position_time_constant_sec: 0.12
-    root_velocity_time_constant_sec: 0.30
-    relative_position_time_constant_sec: 0.10
+    root_position_time_constant_sec: 0.08
+    root_velocity_time_constant_sec: 0.25
+    relative_position_time_constant_sec: 0.045
     root_max_speed_mps: 3.0
     relative_max_speed_mps: 6.0
     root_max_step_m: 0.25
@@ -38,8 +38,11 @@ human_mapping_node:
     # How long a capsule is kept without a measurement. It also holds all the
     # capsules of a body that is missing from the skeleton messages.
     capsule_missing_hold_sec: 0.25
-    angle_ema_alpha: 0.25
-    angle_max_rate_deg: 100.0
+    # dt-aware One-Euro adaptive filter on solved G1 joint angles.
+    angle_min_cutoff_hz: 1.6
+    angle_beta: 0.45
+    angle_d_cutoff_hz: 1.0
+    angle_max_rate_deg: 220.0
     # Smoothing of the heading in pose_topic, per skeleton message.
     heading_ema_alpha: 0.25
     # A pelvis this far from the filtered one, or a heading this far from the
@@ -67,18 +70,10 @@ human_mapping_node:
       - right_shoulder_yaw_joint
       - right_elbow_joint
     q_home: [0.0, 0.0, 0.0, 0.35, 0.18, 0.0, 0.87, 0.35, -0.18, 0.0, 0.87]
-    signs: [1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, -1.0, 1.0, -1.0]
+    # Exact-G1-FK IK outputs direct G1 joint angles, so signs=1 and bias=0.
+    signs: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
     gains: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-    # target = signs * gains * measured angle + bias, clamped to q_min..q_max.
-    # The robot copies the human's angles as measured; no pose of the human
-    # is a reference. bias is the robot's angle where the measured angle is
-    # zero: 1.385 at the elbows, whose measured angle is the bend from a
-    # straight arm while the G1's elbow is 0 with the forearm forward, and a
-    # few hundredths at the shoulders, whose shoulder-to-elbow line is not
-    # quite vertical at 0. Taken from the G1's own skeleton (g1_human's
-    # keypoints at all joints 0). q_home is only what is published while
-    # nobody is tracked; the targets leave it at angle_max_rate_deg.
-    bias: [0.0, 0.0, 0.0, 0.086, -0.034, -0.013, 1.385, 0.086, 0.034, 0.013, 1.385]
+    bias: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     q_min: [-2.094, -0.416, -0.416, -2.471, -1.271, -2.094, -0.838, -2.471, -1.801, -2.094, -0.838]
     q_max: [2.094, 0.416, 0.416, 2.136, 1.801, 2.094, 1.676, 2.136, 1.271, 2.094, 1.676]
 

@@ -36,7 +36,12 @@ inline constexpr std::size_t kNumBody38Points = 38;
 inline constexpr double kPi = 3.14159265358979323846;
 
 inline constexpr int kPelvis = 0;
+inline constexpr int kSpine1 = 1;
+inline constexpr int kSpine2 = 2;
+inline constexpr int kSpine3 = 3;
 inline constexpr int kNeck = 4;
+inline constexpr int kLeftClavicle = 10;
+inline constexpr int kRightClavicle = 11;
 inline constexpr int kLeftShoulder = 12;
 inline constexpr int kRightShoulder = 13;
 inline constexpr int kLeftElbow = 14;
@@ -136,7 +141,16 @@ bool isCircularJoint(std::size_t index);
 
 double wrapAngle(double angle);
 
-JointAngles estimateJointAngles(const BodyPoints &points);
+// Exact G1 upper-arm and forearm unit vectors in torso_link (+X fwd, +Y left, +Z up).
+std::pair<Vec3, Vec3> g1ArmUnitVectors(bool is_left, double shoulder_pitch,
+                                       double shoulder_roll,
+                                       double shoulder_yaw, double elbow);
+
+// Direct G1 upper-body retargeting (exact Z-X-Y waist + 4-DoF projected-LM arm IK).
+// When q_seed is provided, warm-starts arm IK for smooth temporal continuity.
+JointAngles estimateJointAngles(
+    const BodyPoints &points,
+    const std::array<double, kNumJoints> *q_seed = nullptr);
 
 // Yaw of the direction the body faces about the frame's +z axis, from the hip
 // line, or from the shoulder line when a hip is missing. Empty when neither
@@ -263,7 +277,9 @@ bool shouldResetPointFilters(
 
 class AngleFilter {
 public:
-  AngleFilter(double alpha, double max_rate_deg);
+  // dt-aware One-Euro adaptive low-pass filter + per-joint rate limiter.
+  AngleFilter(double min_cutoff_hz, double beta, double max_rate_deg,
+              double d_cutoff_hz = 1.0);
 
   JointAngles update(const JointAngles &angles, double dt);
 
@@ -274,26 +290,28 @@ public:
   void seed(std::size_t index, double value);
 
 private:
-  double alpha_;
+  double min_cutoff_hz_;
+  double beta_;
+  double d_cutoff_hz_;
   double max_rate_;
-  std::array<double, kNumJoints> ema_;
+  std::array<double, kNumJoints> filtered_;
+  std::array<double, kNumJoints> dx_filtered_;
   std::array<double, kNumJoints> prev_;
-  std::array<bool, kNumJoints> has_ema_;
+  std::array<bool, kNumJoints> has_filtered_;
   std::array<bool, kNumJoints> has_prev_;
-  // Shoulder pitch runs from -150 to 210 deg, the range estimateJointAngles
-  // reports it in, so that an arm straight overhead is not at a limit.
+  // Exact 80% MJLab G1 upper-body target limits (matches CONTROLLED_JOINT_TARGET_LIMITS).
   const std::array<std::pair<double, double>, kNumJoints> limits_ = {
-      std::pair<double, double>{-kPi, kPi},
-      std::pair<double, double>{-60.0 * kPi / 180.0, 60.0 * kPi / 180.0},
-      std::pair<double, double>{-60.0 * kPi / 180.0, 60.0 * kPi / 180.0},
-      std::pair<double, double>{-150.0 * kPi / 180.0, 210.0 * kPi / 180.0},
-      std::pair<double, double>{-90.0 * kPi / 180.0, 150.0 * kPi / 180.0},
-      std::pair<double, double>{-kPi, kPi},
-      std::pair<double, double>{0.0, 180.0 * kPi / 180.0},
-      std::pair<double, double>{-150.0 * kPi / 180.0, 210.0 * kPi / 180.0},
-      std::pair<double, double>{-90.0 * kPi / 180.0, 150.0 * kPi / 180.0},
-      std::pair<double, double>{-kPi, kPi},
-      std::pair<double, double>{0.0, 180.0 * kPi / 180.0}};
+      std::pair<double, double>{-2.094, 2.094},
+      std::pair<double, double>{-0.416, 0.416},
+      std::pair<double, double>{-0.416, 0.416},
+      std::pair<double, double>{-2.471, 2.136},
+      std::pair<double, double>{-1.271, 1.801},
+      std::pair<double, double>{-2.094, 2.094},
+      std::pair<double, double>{-0.838, 1.676},
+      std::pair<double, double>{-2.471, 2.136},
+      std::pair<double, double>{-1.801, 1.271},
+      std::pair<double, double>{-2.094, 2.094},
+      std::pair<double, double>{-0.838, 1.676}};
 };
 
 struct CapsuleData {
@@ -493,6 +511,9 @@ private:
   std::array<double, kNumJoints> last_target_{};
 
   std::array<bool, kNumJoints> has_last_target_{};
+
+  std::array<double, kNumJoints> ik_seed_{};
+  bool has_ik_seed_ = false;
 
   std::optional<int64_t> last_angle_time_ns_;
 
