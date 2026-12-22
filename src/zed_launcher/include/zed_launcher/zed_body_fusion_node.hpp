@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,9 +35,17 @@ class ZedBodyFusionNode final : public rclcpp::Node {
 public:
   explicit ZedBodyFusionNode(
       const rclcpp::NodeOptions &options = rclcpp::NodeOptions(),
-      const std::string &node_namespace = "");
+      const std::string &node_namespace = "",
+      const std::atomic_bool *external_stop = nullptr,
+      std::function<void()> on_fatal_stop = {});
 
   ~ZedBodyFusionNode() override;
+
+  void shutdown();
+
+  bool fatalStopTriggered() const {
+    return fatal_stop_triggered_.load(std::memory_order_relaxed);
+  }
 
 private:
   struct CameraSpec {
@@ -182,7 +191,11 @@ private:
 
   void publishPerCameraBodies();
 
-  void shutdown();
+  bool isStopRequested() const {
+    return shutting_down_.load(std::memory_order_relaxed) ||
+           (external_stop_ != nullptr &&
+            external_stop_->load(std::memory_order_relaxed));
+  }
 
   std::string role_;
 
@@ -328,6 +341,16 @@ private:
   std::atomic<uint64_t> max_fused_message_gap_ns_{0};
 
   std::atomic_bool shutting_down_{false};
+
+  const std::atomic_bool *external_stop_ = nullptr;
+
+  std::function<void()> on_fatal_stop_;
+
+  std::atomic<std::size_t> active_camera_workers_{0};
+
+  std::atomic_bool fatal_stop_triggered_{false};
+
+  bool fusion_started_ = false;
 };
 
 } // namespace zed_launcher

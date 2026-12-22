@@ -263,8 +263,12 @@ void copySkeleton3d(RosSkeleton &dest, const SlKeypoints &src) {
 } // namespace
 
 ZedBodyFusionNode::ZedBodyFusionNode(const rclcpp::NodeOptions &options,
-                                     const std::string &node_namespace)
-    : Node("zed_body_fusion_node", node_namespace, options) {
+                                     const std::string &node_namespace,
+                                     const std::atomic_bool *external_stop,
+                                     std::function<void()> on_fatal_stop)
+    : Node("zed_body_fusion_node", node_namespace, options),
+      external_stop_(external_stop),
+      on_fatal_stop_(std::move(on_fatal_stop)) {
   loadParameters();
 
   normalizeMode();
@@ -300,10 +304,17 @@ ZedBodyFusionNode::ZedBodyFusionNode(const rclcpp::NodeOptions &options,
 
   try {
     startCameraPublishers();
-    startFusion();
+    if (!isStopRequested()) {
+      startFusion();
+    }
   } catch (...) {
     shutdown();
     throw;
+  }
+
+  if (isStopRequested()) {
+    shutdown();
+    return;
   }
 
   const auto timer_period =
@@ -943,7 +954,7 @@ ZedBodyFusionNode::imageTimestamp(sl::Camera &camera) {
 
 void ZedBodyFusionNode::publishOverlayImage(CameraWorker &worker,
                                             rclcpp::Clock &steady_clock) {
-  if (!hasOverlayImageSubscribers(worker)) {
+  if (isStopRequested() || !hasOverlayImageSubscribers(worker)) {
     return;
   }
 
@@ -1009,6 +1020,9 @@ void ZedBodyFusionNode::publishOverlayImage(CameraWorker &worker,
         worker.serial_number, error.what());
   }
 
+  if (isStopRequested() || !worker.running.load() || !rclcpp::ok()) {
+    return;
+  }
   worker.overlay_image_pub->publish(std::move(image_msg));
 }
 
@@ -1144,6 +1158,9 @@ void ZedBodyFusionNode::startCameraPublishers() {
   workers_.reserve(fusion_configs_.size());
 
   for (size_t idx = 0; idx < fusion_configs_.size(); ++idx) {
+    if (isStopRequested()) {
+      return;
+    }
     auto &config = fusion_configs_[idx];
     config.communication_parameters.setForSharedMemory();
 
@@ -1179,6 +1196,10 @@ void ZedBodyFusionNode::startCameraPublishers() {
       throw std::runtime_error("Failed to open ZED camera serial " +
                                std::to_string(worker->serial_number) + ": " +
                                zedErrorToString(err));
+    }
+    if (isStopRequested()) {
+      worker->camera.close();
+      return;
     }
 
     const auto opened_information = worker->camera.getCameraInformation();
@@ -1264,6 +1285,7 @@ void ZedBodyFusionNode::startCameraPublishers() {
           std::to_string(worker->serial_number) + ": " + zedErrorToString(err));
     }
 
+    active_camera_workers_.fetch_add(1, std::memory_order_relaxed);
     worker->running = true;
     worker->thread = std::thread(
         [this, raw_worker = worker.get()]() { runCameraWorker(*raw_worker); });
@@ -1286,6 +1308,7 @@ void ZedBodyFusionNode::startFusion() {
     throw std::runtime_error("Failed to initialize Fusion: " +
                              fusionErrorToString(fusion_err));
   }
+  fusion_started_ = true;
 
   for (const auto &config : fusion_configs_) {
     sl::CameraIdentifier uuid;
@@ -1324,12 +1347,30 @@ void ZedBodyFusionNode::startFusion() {
 void ZedBodyFusionNode::runCameraWorker(CameraWorker &worker) {
   rclcpp::Clock steady_clock(RCL_STEADY_TIME);
 
-  while (rclcpp::ok() && worker.running.load()) {
+  while (!isStopRequested() && worker.running.load() && rclcpp::ok()) {
     auto err = worker.camera.grab();
     if (err != sl::ERROR_CODE::SUCCESS) {
       worker.grab_failure_count.fetch_add(1, std::memory_order_relaxed);
       if (err == sl::ERROR_CODE::CORRUPTED_FRAME) {
         worker.corrupted_frame_count.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (err == sl::ERROR_CODE::CAMERA_NOT_INITIALIZED) {
+        RCLCPP_ERROR(get_logger(),
+                     "Camera serial %u stream lost (%s); stopping worker",
+                     worker.serial_number, zedErrorToString(err).c_str());
+        worker.running = false;
+        if (active_camera_workers_.fetch_sub(1, std::memory_order_acq_rel) ==
+                1 &&
+            !isStopRequested()) {
+          RCLCPP_ERROR(
+              get_logger(),
+              "All camera streams lost; shutting down body tracking node");
+          fatal_stop_triggered_.store(true, std::memory_order_relaxed);
+          if (on_fatal_stop_) {
+            on_fatal_stop_();
+          }
+        }
+        break;
       }
       RCLCPP_WARN_THROTTLE(get_logger(), steady_clock, 2000,
                            "Camera serial %u grab failed: %s",
@@ -1344,6 +1385,9 @@ void ZedBodyFusionNode::runCameraWorker(CameraWorker &worker) {
 }
 
 void ZedBodyFusionNode::processFusion() {
+  if (isStopRequested() || !rclcpp::ok()) {
+    return;
+  }
   auto fusion_err = fusion_.process();
   if (fusion_err == sl::FUSION_ERROR_CODE::NO_NEW_DATA_AVAILABLE) {
     fusion_no_data_count_.fetch_add(1, std::memory_order_relaxed);
@@ -1376,6 +1420,9 @@ void ZedBodyFusionNode::processFusion() {
     return;
   }
 
+  if (isStopRequested() || !rclcpp::ok()) {
+    return;
+  }
   per_camera_bodies_retrieved_this_cycle_ = false;
   auto message = toRosMessage(bodies);
   recordFusedMessage(!message.objects.empty());
@@ -1411,7 +1458,7 @@ void ZedBodyFusionNode::recordFusedMessage(bool nonempty) {
 }
 
 void ZedBodyFusionNode::publishDiagnostics() {
-  if (!diagnostics_pub_) {
+  if (!diagnostics_pub_ || isStopRequested() || !rclcpp::ok()) {
     return;
   }
 
@@ -1650,7 +1697,9 @@ void ZedBodyFusionNode::publishDiagnostics() {
     message.status.push_back(std::move(camera_status));
   }
 
-  diagnostics_pub_->publish(std::move(message));
+  if (!isStopRequested() && rclcpp::ok()) {
+    diagnostics_pub_->publish(std::move(message));
+  }
 }
 
 bool ZedBodyFusionNode::bodyPassesConfidence(const sl::BodyData &body) const {
@@ -1986,7 +2035,8 @@ ZedBodyFusionNode::retrieveCameraBodyFallback() {
     }
 
     if (publish_per_camera_skeletons_ && worker->bodies_pub &&
-        worker->bodies_pub->get_subscription_count() > 0) {
+        worker->bodies_pub->get_subscription_count() > 0 &&
+        !isStopRequested() && rclcpp::ok()) {
       auto camera_msg = toRosMessage(camera_bodies, publish_frame_id_, false,
                                      sender_tracking_enabled_);
       worker->bodies_pub->publish(std::move(camera_msg));
@@ -2030,6 +2080,9 @@ void ZedBodyFusionNode::publishPerCameraBodies() {
 
     // Even when retrieving one sender's raw bodies, Fusion expresses
     // coordinates in the requested Fusion reference frame.
+    if (isStopRequested() || !rclcpp::ok()) {
+      return;
+    }
     auto msg = toRosMessage(camera_bodies, publish_frame_id_, false,
                             sender_tracking_enabled_);
     worker->bodies_pub->publish(std::move(msg));
@@ -2057,8 +2110,11 @@ void ZedBodyFusionNode::shutdown() {
     }
   }
 
-  fusion_.disableBodyTracking();
-  fusion_.close();
+  if (fusion_started_) {
+    fusion_.disableBodyTracking();
+    fusion_.close();
+    fusion_started_ = false;
+  }
 
   for (auto &worker : workers_) {
     worker->camera.stopPublishing();
