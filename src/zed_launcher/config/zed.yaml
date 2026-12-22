@@ -1,7 +1,6 @@
 /**:
   ros__parameters:
     input_mode: live
-    enable_apriltag_fusion: false
     fusion_config_path: ""
     camera_names: ['zed']
     camera_serials: [0]

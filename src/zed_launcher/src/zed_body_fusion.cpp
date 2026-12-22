@@ -26,7 +26,6 @@
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <diagnostic_msgs/msg/key_value.hpp>
 #include <opencv2/imgproc.hpp>
-#include <sensor_msgs/distortion_models.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 
 namespace zed_launcher {
@@ -264,10 +263,8 @@ void copySkeleton3d(RosSkeleton &dest, const SlKeypoints &src) {
 } // namespace
 
 ZedBodyFusionNode::ZedBodyFusionNode(const rclcpp::NodeOptions &options,
-                                     ImageProcessor image_processor,
                                      const std::string &node_namespace)
-    : Node("zed_body_fusion_node", node_namespace, options),
-      image_processor_(std::move(image_processor)) {
+    : Node("zed_body_fusion_node", node_namespace, options) {
   loadParameters();
 
   normalizeMode();
@@ -745,8 +742,8 @@ ZedBodyFusionNode::bodiesTopicForCamera(const std::string &camera_name) const {
 }
 
 std::string
-ZedBodyFusionNode::imageFrameForCamera(const std::string &camera_name) const {
-  return camera_name + "_left_camera_optical_frame";
+ZedBodyFusionNode::cameraFrameForCamera(const std::string &camera_name) const {
+  return camera_name + "_left_camera_frame";
 }
 
 geometry_msgs::msg::TransformStamped
@@ -755,7 +752,7 @@ ZedBodyFusionNode::staticCameraTransformForConfig(
   geometry_msgs::msg::TransformStamped transform;
   transform.header.stamp = now();
   transform.header.frame_id = publish_frame_id_;
-  transform.child_frame_id = imageFrameForCamera(cameraNameForConfig(config));
+  transform.child_frame_id = cameraFrameForCamera(cameraNameForConfig(config));
 
   const auto translation = absolute_pose.getTranslation();
   const auto orientation = absolute_pose.getOrientation();
@@ -891,76 +888,16 @@ void ZedBodyFusionNode::updateCameraGravityRotation(CameraWorker &worker) {
   worker.has_gravity_pose = true;
 }
 
-sensor_msgs::msg::CameraInfo
-ZedBodyFusionNode::makeCameraInfo(sl::Camera &camera,
-                                  const std::string &frame_id) const {
-  const auto zed_info = camera.getCameraInformation();
-  const auto &calibration =
-      zed_info.camera_configuration.calibration_parameters;
-  const auto &left = calibration.left_cam;
-
-  sensor_msgs::msg::CameraInfo msg;
-  msg.header.frame_id = frame_id;
-  msg.width = left.image_size.width != 0
-                  ? left.image_size.width
-                  : zed_info.camera_configuration.resolution.width;
-  msg.height = left.image_size.height != 0
-                   ? left.image_size.height
-                   : zed_info.camera_configuration.resolution.height;
-  msg.distortion_model = sensor_msgs::distortion_models::PLUMB_BOB;
-  msg.d.assign(5, 0.0);
-  msg.k = {static_cast<double>(left.fx),
-           0.0,
-           static_cast<double>(left.cx),
-           0.0,
-           static_cast<double>(left.fy),
-           static_cast<double>(left.cy),
-           0.0,
-           0.0,
-           1.0};
-  msg.r = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
-  msg.p = {static_cast<double>(left.fx),
-           0.0,
-           static_cast<double>(left.cx),
-           0.0,
-           0.0,
-           static_cast<double>(left.fy),
-           static_cast<double>(left.cy),
-           0.0,
-           0.0,
-           0.0,
-           1.0,
-           0.0};
-
-  return msg;
-}
-
-void ZedBodyFusionNode::configureImageProcessing(CameraWorker &worker) {
-  worker.camera_name = cameraNameForConfig(worker.config);
-  worker.image_frame_id = imageFrameForCamera(worker.camera_name);
-  worker.camera_info = makeCameraInfo(worker.camera, worker.image_frame_id);
-
-  if (image_processor_) {
-    RCLCPP_INFO(get_logger(),
-                "Queueing owned frames for serial %u to the asynchronous "
-                "image processor",
-                worker.serial_number);
-  }
-}
-
 void ZedBodyFusionNode::configureOverlayPublishing(CameraWorker &worker) {
   if (!publish_overlay_images_) {
     return;
   }
 
-  worker.camera_name = cameraNameForConfig(worker.config);
-  worker.image_frame_id = imageFrameForCamera(worker.camera_name);
   worker.overlay_image_pub = create_publisher<sensor_msgs::msg::Image>(
       overlayImageTopicForCamera(worker.camera_name), rclcpp::SensorDataQoS());
 
   RCLCPP_INFO(get_logger(),
-              "Publishing combined body-tracking overlay images for serial "
-              "%u on %s",
+              "Publishing body-tracking overlay images for serial %u on %s",
               worker.serial_number, worker.overlay_image_pub->get_topic_name());
 }
 
@@ -969,8 +906,6 @@ void ZedBodyFusionNode::configurePerCameraBodyPublishing(CameraWorker &worker) {
     return;
   }
 
-  worker.camera_name = cameraNameForConfig(worker.config);
-  worker.image_frame_id = imageFrameForCamera(worker.camera_name);
   worker.bodies_pub = create_publisher<zed_msgs::msg::ObjectsStamped>(
       bodiesTopicForCamera(worker.camera_name), rclcpp::SensorDataQoS());
 
@@ -1006,42 +941,15 @@ ZedBodyFusionNode::imageTimestamp(sl::Camera &camera) {
   return timeFromNanoseconds(timestamp_ns);
 }
 
-void ZedBodyFusionNode::publishImage(CameraWorker &worker,
-                                     rclcpp::Clock &steady_clock) {
-  const bool render_debug = hasOverlayImageSubscribers(worker);
-  bool process_frame = false;
-  if (image_processor_) {
-    try {
-      process_frame = image_processor_.should_process(worker.camera_name);
-    } catch (const std::exception &error) {
-      RCLCPP_WARN_THROTTLE(get_logger(), steady_clock, 2000,
-                           "Camera serial %u image admission failed: %s",
-                           worker.serial_number, error.what());
-      return;
-    } catch (...) {
-      RCLCPP_WARN_THROTTLE(
-          get_logger(), steady_clock, 2000,
-          "Camera serial %u image admission failed with an unknown exception",
-          worker.serial_number);
-      return;
-    }
-  }
-
-  // With an in-process detector, the debug output is deliberately published at
-  // the admitted detector rate. This keeps every published image a genuinely
-  // combined skeleton + AprilTag overlay and avoids doing image/depth work for
-  // frames that the detector would immediately throttle.
-  if ((image_processor_ && !process_frame) ||
-      (!image_processor_ && !render_debug)) {
+void ZedBodyFusionNode::publishOverlayImage(CameraWorker &worker,
+                                            rclcpp::Clock &steady_clock) {
+  if (!hasOverlayImageSubscribers(worker)) {
     return;
   }
 
-  const bool retrieve_color = render_debug;
-  const auto image_view =
-      retrieve_color ? sl::VIEW::LEFT_BGR : sl::VIEW::LEFT_GRAY;
   const auto image_retrieval_start = std::chrono::steady_clock::now();
-  const auto err =
-      worker.camera.retrieveImage(worker.image, image_view, sl::MEM::CPU);
+  const auto err = worker.camera.retrieveImage(worker.image, sl::VIEW::LEFT_BGR,
+                                               sl::MEM::CPU);
   worker.last_image_retrieval_ns.store(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now() - image_retrieval_start)
@@ -1065,14 +973,12 @@ void ZedBodyFusionNode::publishImage(CameraWorker &worker,
 
   sensor_msgs::msg::Image image_msg;
   image_msg.header.stamp = imageTimestamp(worker.camera);
-  image_msg.header.frame_id = worker.image_frame_id;
+  image_msg.header.frame_id = worker.camera_frame_id;
   image_msg.height = worker.image.getHeight();
   image_msg.width = worker.image.getWidth();
-  image_msg.encoding = retrieve_color ? sensor_msgs::image_encodings::BGR8
-                                      : sensor_msgs::image_encodings::MONO8;
+  image_msg.encoding = sensor_msgs::image_encodings::BGR8;
   image_msg.is_bigendian = false;
-  const uint32_t bytes_per_pixel = retrieve_color ? 3U : 1U;
-  image_msg.step = image_msg.width * bytes_per_pixel;
+  image_msg.step = image_msg.width * 3U;
 
   const size_t src_step = worker.image.getStepBytes(sl::MEM::CPU);
   if (src_step < image_msg.step) {
@@ -1089,130 +995,21 @@ void ZedBodyFusionNode::publishImage(CameraWorker &worker,
                 src + static_cast<size_t>(row) * src_step, image_msg.step);
   }
 
-  auto camera_info_msg = worker.camera_info;
-  camera_info_msg.header.stamp = image_msg.header.stamp;
-  if (camera_info_msg.width > 0 && camera_info_msg.height > 0 &&
-      (camera_info_msg.width != image_msg.width ||
-       camera_info_msg.height != image_msg.height)) {
-    const double scale_x = static_cast<double>(image_msg.width) /
-                           static_cast<double>(camera_info_msg.width);
-    const double scale_y = static_cast<double>(image_msg.height) /
-                           static_cast<double>(camera_info_msg.height);
-    for (const auto index : {0U, 1U, 2U}) {
-      camera_info_msg.k[index] *= scale_x;
-    }
-    for (const auto index : {3U, 4U, 5U}) {
-      camera_info_msg.k[index] *= scale_y;
-    }
-    for (const auto index : {0U, 1U, 2U, 3U}) {
-      camera_info_msg.p[index] *= scale_x;
-    }
-    for (const auto index : {4U, 5U, 6U, 7U}) {
-      camera_info_msg.p[index] *= scale_y;
-    }
-  }
-  camera_info_msg.width = image_msg.width;
-  camera_info_msg.height = image_msg.height;
-
-  std::optional<OwnedDepthFrame> owned_depth;
-  if (process_frame && image_processor_.needs_depth) {
-    const auto depth_retrieval_start = std::chrono::steady_clock::now();
-    const auto depth_err = worker.camera.retrieveMeasure(
-        worker.depth, sl::MEASURE::DEPTH, sl::MEM::CPU,
-        sl::Resolution(static_cast<int>(image_msg.width),
-                       static_cast<int>(image_msg.height)));
-    worker.last_depth_retrieval_ns.store(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - depth_retrieval_start)
-            .count(),
-        std::memory_order_relaxed);
-    if (depth_err != sl::ERROR_CODE::SUCCESS) {
-      RCLCPP_WARN_THROTTLE(get_logger(), steady_clock, 2000,
-                           "Camera serial %u depth retrieval failed: %s",
-                           worker.serial_number,
-                           zedErrorToString(depth_err).c_str());
-    } else if (worker.depth.getDataType() != sl::MAT_TYPE::F32_C1) {
-      RCLCPP_WARN_THROTTLE(
-          get_logger(), steady_clock, 2000,
-          "Camera serial %u returned a non-F32_C1 depth buffer",
-          worker.serial_number);
-    } else {
-      const auto *depth_data = reinterpret_cast<const float *>(
-          worker.depth.getPtr<sl::float1>(sl::MEM::CPU));
-      const std::size_t depth_width = worker.depth.getWidth();
-      const std::size_t depth_height = worker.depth.getHeight();
-      const std::size_t depth_stride = worker.depth.getStepBytes(sl::MEM::CPU);
-      const DepthFrameView candidate{depth_data, depth_width, depth_height,
-                                     depth_stride};
-      if (!candidate) {
-        RCLCPP_WARN_THROTTLE(
-            get_logger(), steady_clock, 2000,
-            "Camera serial %u returned an invalid depth buffer",
-            worker.serial_number);
-      } else {
-        OwnedDepthFrame copy;
-        copy.width = depth_width;
-        copy.height = depth_height;
-        copy.data.resize(depth_width * depth_height);
-        const auto copy_bytes = depth_width * sizeof(float);
-        for (std::size_t row = 0; row < depth_height; ++row) {
-          std::memcpy(copy.data.data() + row * depth_width,
-                      reinterpret_cast<const uint8_t *>(depth_data) +
-                          row * depth_stride,
-                      copy_bytes);
-        }
-        owned_depth = std::move(copy);
-      }
-    }
+  try {
+    drawSkeletonOverlay(worker, image_msg);
+  } catch (const cv::Exception &error) {
+    RCLCPP_WARN_THROTTLE(
+        get_logger(), steady_clock, 2000,
+        "Camera serial %u skeleton overlay drawing failed: %s",
+        worker.serial_number, error.what());
+  } catch (const std::exception &error) {
+    RCLCPP_WARN_THROTTLE(
+        get_logger(), steady_clock, 2000,
+        "Camera serial %u skeleton overlay processing failed: %s",
+        worker.serial_number, error.what());
   }
 
-  std::optional<sensor_msgs::msg::Image> debug_overlay;
-  if (render_debug) {
-    debug_overlay = image_msg;
-    try {
-      drawSkeletonOverlay(worker, *debug_overlay);
-    } catch (const cv::Exception &error) {
-      RCLCPP_WARN_THROTTLE(
-          get_logger(), steady_clock, 2000,
-          "Camera serial %u skeleton overlay drawing failed: %s",
-          worker.serial_number, error.what());
-    } catch (const std::exception &error) {
-      RCLCPP_WARN_THROTTLE(
-          get_logger(), steady_clock, 2000,
-          "Camera serial %u skeleton overlay processing failed: %s",
-          worker.serial_number, error.what());
-    }
-  }
-
-  if (process_frame) {
-    ImageProcessor::DebugPublisher debug_publisher;
-    if (render_debug) {
-      const auto publisher = worker.overlay_image_pub;
-      debug_publisher =
-          [publisher](sensor_msgs::msg::Image &&combined_overlay) {
-            publisher->publish(std::move(combined_overlay));
-          };
-    }
-
-    try {
-      image_processor_.submit(worker.camera_name, std::move(image_msg),
-                              std::move(camera_info_msg),
-                              std::move(owned_depth), std::move(debug_overlay),
-                              std::move(debug_publisher));
-    } catch (const std::exception &error) {
-      RCLCPP_WARN_THROTTLE(get_logger(), steady_clock, 2000,
-                           "Camera serial %u image queue submission failed: %s",
-                           worker.serial_number, error.what());
-    } catch (...) {
-      RCLCPP_WARN_THROTTLE(
-          get_logger(), steady_clock, 2000,
-          "Camera serial %u image queue submission failed with an "
-          "unknown exception",
-          worker.serial_number);
-    }
-  } else if (debug_overlay) {
-    worker.overlay_image_pub->publish(std::move(*debug_overlay));
-  }
+  worker.overlay_image_pub->publish(std::move(image_msg));
 }
 
 double ZedBodyFusionNode::overlayTimestampDeltaSec(
@@ -1409,8 +1206,9 @@ void ZedBodyFusionNode::startCameraPublishers() {
           worker->serial_number, worker->opened_camera_fps, camera_fps_);
     }
 
+    worker->camera_name = cameraNameForConfig(config);
+    worker->camera_frame_id = cameraFrameForCamera(worker->camera_name);
     configurePerCameraBodyPublishing(*worker);
-    configureImageProcessing(*worker);
     configureOverlayPublishing(*worker);
 
     sl::PositionalTrackingParameters tracking_params;
@@ -1540,7 +1338,7 @@ void ZedBodyFusionNode::runCameraWorker(CameraWorker &worker) {
     } else {
       worker.grab_success_count.fetch_add(1, std::memory_order_relaxed);
       updateCameraGravityRotation(worker);
-      publishImage(worker, steady_clock);
+      publishOverlayImage(worker, steady_clock);
     }
   }
 }
@@ -1662,20 +1460,6 @@ void ZedBodyFusionNode::publishDiagnostics() {
   sl::FusionMetrics metrics;
   const auto metrics_error = fusion_.getProcessMetrics(metrics);
   const auto sender_states = fusion_.getSenderState();
-  std::vector<ImageProcessorCameraStats> image_processor_stats;
-  if (image_processor_ && image_processor_.stats) {
-    try {
-      image_processor_stats = image_processor_.stats();
-    } catch (const std::exception &error) {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-                           "Image processor diagnostics failed: %s",
-                           error.what());
-    } catch (...) {
-      RCLCPP_WARN_THROTTLE(
-          get_logger(), *get_clock(), 2000,
-          "Image processor diagnostics failed with an unknown exception");
-    }
-  }
 
   diagnostic_msgs::msg::DiagnosticArray message;
   message.header.stamp = now();
@@ -1791,30 +1575,6 @@ void ZedBodyFusionNode::publishDiagnostics() {
                        static_cast<double>(worker->last_image_retrieval_ns.load(
                            std::memory_order_relaxed)) /
                            1.0e6);
-    addDiagnosticFloat(camera_status, "last_depth_retrieval_ms",
-                       static_cast<double>(worker->last_depth_retrieval_ns.load(
-                           std::memory_order_relaxed)) /
-                           1.0e6);
-
-    const auto processor_stats =
-        std::find_if(image_processor_stats.begin(), image_processor_stats.end(),
-                     [&worker](const ImageProcessorCameraStats &candidate) {
-                       return candidate.camera_name == worker->camera_name;
-                     });
-    if (processor_stats != image_processor_stats.end()) {
-      addDiagnosticValue(camera_status, "apriltag_frames_submitted_total",
-                         processor_stats->submitted);
-      addDiagnosticValue(camera_status, "apriltag_frames_processed_total",
-                         processor_stats->processed);
-      addDiagnosticValue(camera_status, "apriltag_pending_overwritten_total",
-                         processor_stats->overwritten);
-      addDiagnosticValue(camera_status, "apriltag_stale_dropped_total",
-                         processor_stats->stale_dropped);
-      addDiagnosticFloat(camera_status, "apriltag_last_processing_ms",
-                         processor_stats->last_processing_ms);
-      addDiagnosticFloat(camera_status, "apriltag_last_queue_age_ms",
-                         processor_stats->last_job_age_ms);
-    }
 
     sl::CameraIdentifier identifier(worker->serial_number);
     const auto sender = sender_states.find(identifier);

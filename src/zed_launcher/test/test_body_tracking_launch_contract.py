@@ -19,7 +19,7 @@ def _load_ros_params(path: Path, node_key: str = "/**") -> dict:
     return data[node_key]["ros__parameters"]
 
 
-def test_body_tracking_launch_uses_combined_in_process_pipeline():
+def test_body_tracking_launch_uses_body_tracking_node():
     launch = ET.parse(LAUNCH_PATH).getroot()
     executables = [node.attrib.get("exec") for node in launch.findall("node")]
 
@@ -51,11 +51,11 @@ def test_body_tracking_launch_uses_combined_in_process_pipeline():
     }
     assert inline_params["publish_overlay_images"] == "$(var debug)"
     assert inline_params["publish_per_camera_skeletons"] == "$(var debug)"
-    assert inline_params["publish_debug_images"] == "$(var debug)"
+    assert "publish_debug_images" not in inline_params
     assert "publish_images" not in inline_params
 
 
-def test_continuity_and_apriltag_defaults_in_yaml():
+def test_body_tracking_defaults_in_yaml():
     params = _load_ros_params(BODY_TRACKING_CONFIG_PATH)
 
     expected_defaults = {
@@ -83,43 +83,10 @@ def test_continuity_and_apriltag_defaults_in_yaml():
         "sender_tracking_enabled": True,
         "fusion_tracking_enabled": True,
         "body_fitting_enabled": True,
-        "max_detection_rate_hz": 20.0,
-        "use_depth": True,
-        "depth_inner_margin_ratio": 0.20,
-        "depth_min_valid_samples": 25,
-        "depth_min_valid_fraction": 0.25,
-        "depth_plane_inlier_threshold_m": 0.015,
-        "depth_plane_max_rmse_m": 0.010,
-        "depth_max_pnp_translation_delta_m": 0.20,
-        "depth_max_pnp_rotation_delta_deg": 20.0,
-        "depth_max_size_error_fraction": 0.25,
-        "pnp_ambiguity_reprojection_margin_px": 0.25,
-        "pnp_prior_max_age_sec": 0.25,
-        "learn_tag_transform": True,
-        "tag_transform_bootstrap_duration_sec": 2.5,
-        "tag_transform_bootstrap_min_samples": 30,
-        "tag_transform_pair_max_age_sec": 0.10,
-        "tag_transform_bootstrap_translation_outlier_m": 0.03,
-        "tag_transform_bootstrap_rotation_outlier_deg": 8.0,
-        "tag_transform_online_alpha": 0.01,
-        "tag_transform_max_translation_step_m": 0.002,
-        "tag_transform_max_rotation_step_deg": 0.25,
-        "tag_pair_baseline_orientation_weight": 0.0,
-        "fixed_tag_frame_z_m": 1.0,
-        "kalman_position_measurement_std_m": 0.010,
-        "kalman_yaw_measurement_std_deg": 1.5,
-        "kalman_linear_acceleration_std_mps2": 1.0,
-        "kalman_yaw_acceleration_std_degps2": 90.0,
-        "kalman_initial_linear_velocity_std_mps": 1.0,
-        "kalman_initial_yaw_rate_std_degps": 90.0,
-        "kalman_reset_sec": 0.5,
-        "initial_tag_frame_offset_m": 0.03,
-        "learn_tag_separation": True,
-        "tag_separation_ema_alpha": 0.05,
-        "tag_separation_max_innovation_m": 0.02,
     }
 
     assert {name: params.get(name) for name in expected_defaults} == expected_defaults
+    assert not any("apriltag" in key or "tag_" in key for key in params)
 
 
 def test_zed_launch_and_yaml_overrides():
@@ -154,7 +121,7 @@ def test_zed_launch_and_yaml_overrides():
 
     zed_params = _load_ros_params(ZED_CONFIG_PATH)
     assert zed_params["input_mode"] == "live"
-    assert zed_params["enable_apriltag_fusion"] is False
+    assert "enable_apriltag_fusion" not in zed_params
     assert zed_params["fusion_config_path"] == ""
     assert zed_params["camera_names"] == ["zed"]
     assert zed_params["camera_serials"] == [0]
@@ -194,7 +161,7 @@ def test_server_stream_defaults_match_default_profile():
     assert _load_ros_params(SERVER_CONFIG_PATH, "/zed_right/zed_node")["stream_server"]["port"] == 30002
 
 
-def test_rviz_exposes_only_three_combined_camera_overlays():
+def test_rviz_exposes_three_camera_overlays_and_frames():
     config = RVIZ_PATH.read_text(encoding="utf-8")
     expected_topics = {
         f"/zed_{camera}/zed_node/rgb/color/rect/body_tracking_overlay"
@@ -209,6 +176,10 @@ def test_rviz_exposes_only_three_combined_camera_overlays():
 
     assert configured_topics == expected_topics
     assert config.count("Class: rviz_default_plugins/Image") == 3
+    for camera in ("left", "center", "right"):
+        assert f"Reference Frame: zed_{camera}_left_camera_frame" in config
+    assert "tag_frame" not in config
+    assert "left_camera_optical_frame" not in config
     assert "/rgb/color/rect/skeleton_overlay" not in config
     assert "/rgb/color/rect/apriltag_overlay" not in config
     assert "/rgb/color/rect/image" not in config

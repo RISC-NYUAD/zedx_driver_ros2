@@ -141,7 +141,6 @@ def _launch_nodes(context):
                             "camera_serials": [selection.serial_number],
                             "stream_ports": [selection.stream_port],
                             "publish_overlay_images": debug,
-                            "publish_debug_images": debug,
                         },
                     ],
                 ),

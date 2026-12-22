@@ -11,7 +11,6 @@ Panels:
         - /Axes3
         - /Axes4
         - /MarkerArray1
-        - /Axes5
         - /ZedOdDisplay1
         - /ZedOdDisplay1/Topic1
         - /ZedOdDisplay2
@@ -73,21 +72,21 @@ Visualization Manager:
       Length: 0.5
       Name: Axes
       Radius: 0.10000000149011612
-      Reference Frame: zed_center_left_camera_optical_frame
+      Reference Frame: zed_center_left_camera_frame
       Value: true
     - Class: rviz_default_plugins/Axes
       Enabled: true
       Length: 0.5
       Name: Axes
       Radius: 0.10000000149011612
-      Reference Frame: zed_left_left_camera_optical_frame
+      Reference Frame: zed_left_left_camera_frame
       Value: true
     - Class: rviz_default_plugins/Axes
       Enabled: true
       Length: 0.5
       Name: Axes
       Radius: 0.10000000149011612
-      Reference Frame: zed_right_left_camera_optical_frame
+      Reference Frame: zed_right_left_camera_frame
       Value: true
     - Class: rviz_default_plugins/MarkerArray
       Enabled: true
@@ -100,13 +99,6 @@ Visualization Manager:
         History Policy: Keep Last
         Reliability Policy: Reliable
         Value: /human/collider_markers
-      Value: true
-    - Class: rviz_default_plugins/Axes
-      Enabled: true
-      Length: 0.5
-      Name: Axes
-      Radius: 0.10000000149011612
-      Reference Frame: tag_frame
       Value: true
     - Class: rviz_plugin_zed_od/ZedOdDisplay
       Enabled: true

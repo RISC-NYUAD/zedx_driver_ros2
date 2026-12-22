@@ -1,6 +1,5 @@
 #pragma once
 
-#include "zed_launcher/depth_frame.hpp"
 #include "zed_launcher/single_body_continuity.hpp"
 
 #include <sl/Camera.hpp>
@@ -12,7 +11,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -26,7 +24,6 @@
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <opencv2/core.hpp>
 #include <rclcpp/rclcpp.hpp>
-#include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <tf2_ros/static_transform_broadcaster.h>
 #include <zed_msgs/msg/objects_stamped.hpp>
@@ -35,41 +32,8 @@ namespace zed_launcher {
 
 class ZedBodyFusionNode final : public rclcpp::Node {
 public:
-  struct ImageProcessorCameraStats {
-    std::string camera_name;
-    uint64_t submitted = 0;
-    uint64_t processed = 0;
-    uint64_t overwritten = 0;
-    uint64_t stale_dropped = 0;
-    double last_processing_ms = 0.0;
-    double last_job_age_ms = 0.0;
-  };
-
-  struct ImageProcessor {
-    using DebugPublisher =
-        std::function<void(sensor_msgs::msg::Image &&debug_image)>;
-    using Submit = std::function<void(
-        std::string camera_name, sensor_msgs::msg::Image source,
-        sensor_msgs::msg::CameraInfo camera_info,
-        std::optional<OwnedDepthFrame> depth,
-        std::optional<sensor_msgs::msg::Image> debug_overlay,
-        DebugPublisher debug_publisher)>;
-
-    ImageProcessor() : needs_depth(false) {}
-
-    std::function<bool(const std::string &camera_name)> should_process;
-    Submit submit;
-    std::function<std::vector<ImageProcessorCameraStats>()> stats;
-    bool needs_depth;
-
-    [[nodiscard]] explicit operator bool() const noexcept {
-      return static_cast<bool>(should_process) && static_cast<bool>(submit);
-    }
-  };
-
   explicit ZedBodyFusionNode(
       const rclcpp::NodeOptions &options = rclcpp::NodeOptions(),
-      ImageProcessor image_processor = ImageProcessor{},
       const std::string &node_namespace = "");
 
   ~ZedBodyFusionNode() override;
@@ -92,15 +56,13 @@ private:
     sl::FusionConfiguration config;
     sl::Camera camera;
     sl::Mat image;
-    sl::Mat depth;
-    sensor_msgs::msg::CameraInfo camera_info;
     rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr overlay_image_pub;
     rclcpp::Publisher<zed_msgs::msg::ObjectsStamped>::SharedPtr bodies_pub;
     sl::Bodies overlay_bodies;
     std::thread thread;
     std::atomic_bool running{false};
     std::string camera_name;
-    std::string image_frame_id;
+    std::string camera_frame_id;
     unsigned int serial_number = 0;
     int opened_camera_fps = 0;
     std::size_t opened_image_width = 0;
@@ -112,7 +74,6 @@ private:
     std::atomic<uint64_t> grab_failure_count{0};
     std::atomic<uint64_t> corrupted_frame_count{0};
     std::atomic<int64_t> last_image_retrieval_ns{0};
-    std::atomic<int64_t> last_depth_retrieval_ns{0};
     std::deque<GrabCounterSample> diagnostic_grab_history;
   };
 
@@ -139,7 +100,7 @@ private:
 
   std::string bodiesTopicForCamera(const std::string &camera_name) const;
 
-  std::string imageFrameForCamera(const std::string &camera_name) const;
+  std::string cameraFrameForCamera(const std::string &camera_name) const;
 
   geometry_msgs::msg::TransformStamped
   staticCameraTransformForConfig(const sl::FusionConfiguration &config,
@@ -148,11 +109,6 @@ private:
   bool publishStaticCameraTransforms();
 
   void updateCameraGravityRotation(CameraWorker &worker);
-
-  sensor_msgs::msg::CameraInfo
-  makeCameraInfo(sl::Camera &camera, const std::string &frame_id) const;
-
-  void configureImageProcessing(CameraWorker &worker);
 
   void configureOverlayPublishing(CameraWorker &worker);
 
@@ -165,7 +121,7 @@ private:
 
   builtin_interfaces::msg::Time imageTimestamp(sl::Camera &camera);
 
-  void publishImage(CameraWorker &worker, rclcpp::Clock &steady_clock);
+  void publishOverlayImage(CameraWorker &worker, rclcpp::Clock &steady_clock);
 
   double
   overlayTimestampDeltaSec(const sl::Bodies &bodies,
@@ -327,8 +283,6 @@ private:
   bool allow_reduced_precision_inference_ = false;
 
   int sdk_verbose_ = 1;
-
-  ImageProcessor image_processor_;
 
   std::vector<CameraSpec> camera_specs_;
 

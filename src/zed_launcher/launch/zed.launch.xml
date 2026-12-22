@@ -12,7 +12,6 @@
       <param from="$(find-pkg-share zed_launcher)/config/zed.yaml" />
       <param name="publish_overlay_images" value="$(var debug)" />
       <param name="publish_per_camera_skeletons" value="$(var debug)" />
-      <param name="publish_debug_images" value="$(var debug)" />
     </node>
   </group>
 
