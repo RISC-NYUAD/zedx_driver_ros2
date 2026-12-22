@@ -25,6 +25,7 @@
 
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <diagnostic_msgs/msg/key_value.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 
@@ -460,6 +461,9 @@ void ZedBodyFusionNode::loadParameters() {
                                                       confidence_threshold_);
   overlay_max_skeleton_age_sec_ =
       declare_parameter<double>("overlay_max_skeleton_age_sec", 0.5);
+  image_publish_rate_hz_ =
+      declare_parameter<double>("image_publish_rate_hz", 5.0);
+  image_jpeg_quality_ = declare_parameter<int>("image_jpeg_quality", 95);
   sender_tracking_enabled_ =
       declare_parameter<bool>("sender_tracking_enabled", true);
   fusion_tracking_enabled_ =
@@ -507,6 +511,14 @@ void ZedBodyFusionNode::loadParameters() {
   if (overlay_max_skeleton_age_sec_ < 0.0) {
     throw std::runtime_error(
         "overlay_max_skeleton_age_sec must be non-negative");
+  }
+  if (!std::isfinite(image_publish_rate_hz_) || image_publish_rate_hz_ < 0.0) {
+    throw std::runtime_error(
+        "image_publish_rate_hz must be finite and non-negative");
+  }
+  if (image_jpeg_quality_ < 1 || image_jpeg_quality_ > 100) {
+    throw std::runtime_error(
+        "image_jpeg_quality must be in the range [1, 100]");
   }
   if (camera_fps_ <= 0) {
     throw std::runtime_error("camera_fps must be positive");
@@ -747,6 +759,16 @@ std::string ZedBodyFusionNode::overlayImageTopicForCamera(
   return "/" + camera_name + "/zed_node/rgb/color/rect/body_tracking_overlay";
 }
 
+std::string ZedBodyFusionNode::compressedImageTopicForCamera(
+    const std::string &camera_name) const {
+  return "/" + camera_name + "/zed_node/rgb/color/rect/image/compressed";
+}
+
+std::string ZedBodyFusionNode::cameraInfoTopicForCamera(
+    const std::string &camera_name) const {
+  return "/" + camera_name + "/zed_node/rgb/color/rect/camera_info";
+}
+
 std::string
 ZedBodyFusionNode::bodiesTopicForCamera(const std::string &camera_name) const {
   return "/" + camera_name + "/zed_node/body_trk/skeletons";
@@ -912,6 +934,53 @@ void ZedBodyFusionNode::configureOverlayPublishing(CameraWorker &worker) {
               worker.serial_number, worker.overlay_image_pub->get_topic_name());
 }
 
+void ZedBodyFusionNode::configureImageAndInfoPublishing(
+    CameraWorker &worker, const sl::CameraInformation &camera_info) {
+  const auto &left_cam =
+      camera_info.camera_configuration.calibration_parameters.left_cam;
+  const auto width =
+      static_cast<uint32_t>(camera_info.camera_configuration.resolution.width);
+  const auto height =
+      static_cast<uint32_t>(camera_info.camera_configuration.resolution.height);
+
+  auto &info_msg = worker.camera_info_template;
+  info_msg.header.stamp = now();
+  info_msg.header.frame_id = worker.camera_frame_id;
+  info_msg.width = width;
+  info_msg.height = height;
+  info_msg.distortion_model = "plumb_bob";
+  info_msg.d = {0.0, 0.0, 0.0, 0.0, 0.0};
+  info_msg.k = {left_cam.fx, 0.0, left_cam.cx, 0.0, left_cam.fy,
+                left_cam.cy, 0.0, 0.0,         1.0};
+  info_msg.r = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+  info_msg.p = {left_cam.fx, 0.0, left_cam.cx, 0.0, 0.0, left_cam.fy,
+                left_cam.cy, 0.0, 0.0,         0.0, 1.0, 0.0};
+
+  worker.camera_info_pub = create_publisher<sensor_msgs::msg::CameraInfo>(
+      cameraInfoTopicForCamera(worker.camera_name),
+      rclcpp::QoS(1).transient_local().reliable());
+  worker.camera_info_pub->publish(info_msg);
+  RCLCPP_INFO(get_logger(),
+              "Publishing rectified camera_info for serial %u on %s "
+              "(%ux%u, fx=%.2f fy=%.2f cx=%.2f cy=%.2f)",
+              worker.serial_number, worker.camera_info_pub->get_topic_name(),
+              width, height, left_cam.fx, left_cam.fy, left_cam.cx,
+              left_cam.cy);
+
+  if (image_publish_rate_hz_ > 0.0) {
+    worker.compressed_image_pub =
+        create_publisher<sensor_msgs::msg::CompressedImage>(
+            compressedImageTopicForCamera(worker.camera_name),
+            rclcpp::SensorDataQoS());
+    RCLCPP_INFO(
+        get_logger(),
+        "Compressed rectified images ready for serial %u on %s (%.1f Hz, "
+        "JPEG q=%d, subscriber-gated)",
+        worker.serial_number, worker.compressed_image_pub->get_topic_name(),
+        image_publish_rate_hz_, image_jpeg_quality_);
+  }
+}
+
 void ZedBodyFusionNode::configurePerCameraBodyPublishing(CameraWorker &worker) {
   if (!publish_per_camera_skeletons_) {
     return;
@@ -929,6 +998,12 @@ bool ZedBodyFusionNode::hasOverlayImageSubscribers(
     const CameraWorker &worker) const {
   return publish_overlay_images_ && worker.overlay_image_pub &&
          worker.overlay_image_pub->get_subscription_count() > 0;
+}
+
+bool ZedBodyFusionNode::hasCompressedImageSubscribers(
+    const CameraWorker &worker) const {
+  return image_publish_rate_hz_ > 0.0 && worker.compressed_image_pub &&
+         worker.compressed_image_pub->get_subscription_count() > 0;
 }
 
 builtin_interfaces::msg::Time
@@ -952,9 +1027,18 @@ ZedBodyFusionNode::imageTimestamp(sl::Camera &camera) {
   return timeFromNanoseconds(timestamp_ns);
 }
 
-void ZedBodyFusionNode::publishOverlayImage(CameraWorker &worker,
+void ZedBodyFusionNode::publishCameraImages(CameraWorker &worker,
                                             rclcpp::Clock &steady_clock) {
-  if (isStopRequested() || !hasOverlayImageSubscribers(worker)) {
+  if (isStopRequested()) {
+    return;
+  }
+
+  const bool need_overlay = hasOverlayImageSubscribers(worker);
+  const auto steady_now = std::chrono::steady_clock::now();
+  const bool need_compressed =
+      hasCompressedImageSubscribers(worker) &&
+      steady_now >= worker.next_compressed_image_publish_at;
+  if (!need_overlay && !need_compressed) {
     return;
   }
 
@@ -982,22 +1066,67 @@ void ZedBodyFusionNode::publishOverlayImage(CameraWorker &worker,
     return;
   }
 
-  sensor_msgs::msg::Image image_msg;
-  image_msg.header.stamp = imageTimestamp(worker.camera);
-  image_msg.header.frame_id = worker.camera_frame_id;
-  image_msg.height = worker.image.getHeight();
-  image_msg.width = worker.image.getWidth();
-  image_msg.encoding = sensor_msgs::image_encodings::BGR8;
-  image_msg.is_bigendian = false;
-  image_msg.step = image_msg.width * 3U;
-
+  const uint32_t width = static_cast<uint32_t>(worker.image.getWidth());
+  const uint32_t height = static_cast<uint32_t>(worker.image.getHeight());
+  const uint32_t row_bytes = width * 3U;
   const size_t src_step = worker.image.getStepBytes(sl::MEM::CPU);
-  if (src_step < image_msg.step) {
+  if (src_step < row_bytes) {
     RCLCPP_WARN_THROTTLE(get_logger(), steady_clock, 2000,
                          "Camera serial %u image step is smaller than expected",
                          worker.serial_number);
     return;
   }
+
+  const auto stamp = imageTimestamp(worker.camera);
+
+  if (need_compressed) {
+    const auto period =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(1.0 / image_publish_rate_hz_));
+    if (worker.next_compressed_image_publish_at ==
+            std::chrono::steady_clock::time_point{} ||
+        steady_now - worker.next_compressed_image_publish_at > period) {
+      worker.next_compressed_image_publish_at = steady_now + period;
+    } else {
+      worker.next_compressed_image_publish_at += period;
+    }
+
+    cv::Mat bgr_view(static_cast<int>(height), static_cast<int>(width), CV_8UC3,
+                     const_cast<uint8_t *>(src), src_step);
+    sensor_msgs::msg::CompressedImage compressed_msg;
+    compressed_msg.header.stamp = stamp;
+    compressed_msg.header.frame_id = worker.camera_frame_id;
+    compressed_msg.format = "bgr8; jpeg compressed bgr8";
+    const std::vector<int> encode_params{cv::IMWRITE_JPEG_QUALITY,
+                                         image_jpeg_quality_};
+    if (cv::imencode(".jpg", bgr_view, compressed_msg.data, encode_params)) {
+      if (!isStopRequested() && worker.running.load() && rclcpp::ok()) {
+        worker.compressed_image_pub->publish(std::move(compressed_msg));
+        if (worker.camera_info_pub) {
+          auto info_msg = worker.camera_info_template;
+          info_msg.header.stamp = stamp;
+          worker.camera_info_pub->publish(std::move(info_msg));
+        }
+      }
+    } else {
+      RCLCPP_WARN_THROTTLE(get_logger(), steady_clock, 2000,
+                           "Camera serial %u JPEG encoding failed",
+                           worker.serial_number);
+    }
+  }
+
+  if (!need_overlay) {
+    return;
+  }
+
+  sensor_msgs::msg::Image image_msg;
+  image_msg.header.stamp = stamp;
+  image_msg.header.frame_id = worker.camera_frame_id;
+  image_msg.height = height;
+  image_msg.width = width;
+  image_msg.encoding = sensor_msgs::image_encodings::BGR8;
+  image_msg.is_bigendian = false;
+  image_msg.step = row_bytes;
 
   image_msg.data.resize(static_cast<size_t>(image_msg.height) * image_msg.step);
   for (uint32_t row = 0; row < image_msg.height; ++row) {
@@ -1231,6 +1360,7 @@ void ZedBodyFusionNode::startCameraPublishers() {
     worker->camera_frame_id = cameraFrameForCamera(worker->camera_name);
     configurePerCameraBodyPublishing(*worker);
     configureOverlayPublishing(*worker);
+    configureImageAndInfoPublishing(*worker, opened_information);
 
     sl::PositionalTrackingParameters tracking_params;
     tracking_params.set_as_static = set_as_static_;
@@ -1379,7 +1509,7 @@ void ZedBodyFusionNode::runCameraWorker(CameraWorker &worker) {
     } else {
       worker.grab_success_count.fetch_add(1, std::memory_order_relaxed);
       updateCameraGravityRotation(worker);
-      publishOverlayImage(worker, steady_clock);
+      publishCameraImages(worker, steady_clock);
     }
   }
 }

@@ -25,6 +25,8 @@
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <opencv2/core.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
+#include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <tf2_ros/static_transform_broadcaster.h>
 #include <zed_msgs/msg/objects_stamped.hpp>
@@ -66,6 +68,11 @@ private:
     sl::Camera camera;
     sl::Mat image;
     rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr overlay_image_pub;
+    rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr
+        compressed_image_pub;
+    rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_pub;
+    sensor_msgs::msg::CameraInfo camera_info_template;
+    std::chrono::steady_clock::time_point next_compressed_image_publish_at{};
     rclcpp::Publisher<zed_msgs::msg::ObjectsStamped>::SharedPtr bodies_pub;
     sl::Bodies overlay_bodies;
     std::thread thread;
@@ -107,6 +114,11 @@ private:
 
   std::string overlayImageTopicForCamera(const std::string &camera_name) const;
 
+  std::string
+  compressedImageTopicForCamera(const std::string &camera_name) const;
+
+  std::string cameraInfoTopicForCamera(const std::string &camera_name) const;
+
   std::string bodiesTopicForCamera(const std::string &camera_name) const;
 
   std::string cameraFrameForCamera(const std::string &camera_name) const;
@@ -121,16 +133,21 @@ private:
 
   void configureOverlayPublishing(CameraWorker &worker);
 
+  void configureImageAndInfoPublishing(
+      CameraWorker &worker, const sl::CameraInformation &camera_info);
+
   void configurePerCameraBodyPublishing(CameraWorker &worker);
 
   bool hasOverlayImageSubscribers(const CameraWorker &worker) const;
+
+  bool hasCompressedImageSubscribers(const CameraWorker &worker) const;
 
   builtin_interfaces::msg::Time
   timeFromNanoseconds(uint64_t timestamp_ns) const;
 
   builtin_interfaces::msg::Time imageTimestamp(sl::Camera &camera);
 
-  void publishOverlayImage(CameraWorker &worker, rclcpp::Clock &steady_clock);
+  void publishCameraImages(CameraWorker &worker, rclcpp::Clock &steady_clock);
 
   double
   overlayTimestampDeltaSec(const sl::Bodies &bodies,
@@ -230,6 +247,10 @@ private:
   double overlay_min_confidence_ = 65.0;
 
   double overlay_max_skeleton_age_sec_ = 0.5;
+
+  double image_publish_rate_hz_ = 5.0;
+
+  int image_jpeg_quality_ = 95;
 
   double single_body_switch_margin_ = 10.0;
 

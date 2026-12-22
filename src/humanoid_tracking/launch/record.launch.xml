@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<launch>
+  <arg
+    name="output_dir"
+    default="/workspace/ros2_ws/src/zedx_driver/bag"
+    description="Directory where timestamped bag folders are created"
+  />
+  <arg
+    name="bag_name"
+    default="$(eval &quot;'humanoid_' + __import__('time').strftime('%Y%m%d_%H%M%S')&quot;)"
+    description="Bag folder name created inside output_dir"
+  />
+  <arg
+    name="storage"
+    default="mcap"
+    description="rosbag2 storage plugin (mcap or sqlite3)"
+  />
+
+  <executable
+    cmd="mkdir -p $(var output_dir) &amp;&amp; exec ros2 bag record -s $(var storage) -o $(var output_dir)/$(var bag_name) --topics /zed_left/zed_node/rgb/color/rect/image/compressed /zed_center/zed_node/rgb/color/rect/image/compressed /zed_right/zed_node/rgb/color/rect/image/compressed /zed_left/zed_node/rgb/color/rect/camera_info /zed_center/zed_node/rgb/color/rect/camera_info /zed_right/zed_node/rgb/color/rect/camera_info /tf /tf_static /robot_description /joint_states /pose/pelvis /vicon/unitree_g1/unitree_g1 /vicon/zed_46229474/zed_46229474"
+    shell="true"
+    output="screen"
+  />
+</launch>

@@ -4,6 +4,7 @@ project(zed_launcher)
 find_package(ament_cmake REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS
   core
+  imgcodecs
   imgproc
 )
 find_package(diagnostic_msgs REQUIRED)
@@ -46,6 +47,7 @@ target_include_directories(body_tracking_node PRIVATE
 target_link_libraries(body_tracking_node
   ${ZED_LIBRARIES}
   opencv_core
+  opencv_imgcodecs
   opencv_imgproc
   CUDA::cudart
 )
