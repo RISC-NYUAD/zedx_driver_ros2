@@ -8,8 +8,8 @@
     camera_resolution: HD1080
     camera_fps: 30
     depth_mode: NEURAL
-    body_model: HUMAN_BODY_ACCURATE
-    body_format: BODY_18
+    body_model: HUMAN_BODY_MEDIUM
+    body_format: BODY_38
     confidence_threshold: 65.0
     overlay_min_confidence: 65.0
     overlay_max_skeleton_age_sec: 0.5
@@ -27,7 +27,7 @@
     publish_frame_id: fusion_world
     output_topic: body_trk/skeletons
     fusion_reference_frame: WORLD
-    fusion_publish_rate_hz: 20.0
+    fusion_publish_rate_hz: 30.0
     fusion_diagnostics_rate_hz: 1.0
     fusion_skeleton_smoothing: 0.1
     fusion_minimum_allowed_cameras: 1
