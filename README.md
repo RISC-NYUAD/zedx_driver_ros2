@@ -17,7 +17,7 @@ ROS 2 body tracking and human-to-G1 retargeting for ZED X (multi-camera via ZED 
 
 2. Configure Zenoh in `src/RMW_ZENOH_ROUTER_CONFIG.json5`:
    - **ZED Box / single machine:** leave as is.
-   - **Workstation:** add the ZED Box IP to `connect.endpoints` (e.g. `["tcp/192.168.0.133:7447"]`).
+   - **Workstation:** add the ZED Box IP to `connect.endpoints` (e.g. `["tcp/192.168.123.50:7447"]`).
 
 3. Set `FROM` and `ROS_DISTRO` in `docker/Dockerfile` (all ROS peers must match distro):
 

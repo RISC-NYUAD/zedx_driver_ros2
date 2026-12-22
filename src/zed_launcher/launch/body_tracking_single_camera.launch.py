@@ -134,7 +134,7 @@ def _launch_nodes(context):
                         str(single_params),
                         {
                             "stream_address": os.environ.get(
-                                "ZED_BOX_IP", "127.0.0.1"
+                                "ZED_BOX_IP", "192.168.123.50"
                             ),
                             "fusion_config_path": str(calibration_path),
                             "camera_names": [selection.name],

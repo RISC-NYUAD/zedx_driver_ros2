@@ -4,7 +4,7 @@
 
   <node pkg="zed_launcher" exec="body_tracking_node" output="screen">
     <param from="$(find-pkg-share zed_launcher)/config/body_tracking.yaml" />
-    <param name="stream_address" value="$(env ZED_BOX_IP 127.0.0.1)" />
+    <param name="stream_address" value="$(env ZED_BOX_IP 192.168.123.50)" />
     <param
       name="fusion_config_path"
       value="$(find-pkg-share zed_launcher)/calibration/zedx/calibration.json"
