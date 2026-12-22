@@ -43,18 +43,3 @@
     mapping:
       mapping_enabled: false
       publish_det_plane: false
-
-/zed_left/zed_node:
-  ros__parameters:
-    stream_server:
-      port: 30000
-
-/zed_center/zed_node:
-  ros__parameters:
-    stream_server:
-      port: 30004
-
-/zed_right/zed_node:
-  ros__parameters:
-    stream_server:
-      port: 30002

@@ -137,8 +137,14 @@ def test_server_stream_defaults_match_default_profile():
     launch = ET.parse(SERVER_LAUNCH_PATH).getroot()
     assert launch.findall("arg") == []
 
-    camera_includes = launch.findall("include")
+    # First camera starts immediately; cameras 2 and 3 are staggered via <timer>.
+    assert len(launch.findall("include")) == 1
+    timers = launch.findall("timer")
+    assert [float(t.attrib["period"]) for t in timers] == [5.0, 10.0]
+
+    camera_includes = list(launch.iter("include"))
     assert len(camera_includes) == 3
+    ports_by_camera = {}
     for include in camera_includes:
         args = {
             arg.attrib["name"]: arg.attrib.get("value")
@@ -148,17 +154,26 @@ def test_server_stream_defaults_match_default_profile():
             args["ros_params_override_path"]
             == "$(find-pkg-share zed_launcher)/config/server.yaml"
         )
+        ports_by_camera[args["camera_name"]] = args["param_overrides"]
 
-    common = _load_ros_params(SERVER_CONFIG_PATH, "/**")
+    assert ports_by_camera == {
+        "zed_left": "stream_server.port:=30000",
+        "zed_center": "stream_server.port:=30004",
+        "zed_right": "stream_server.port:=30002",
+    }
+
+    # Keep only /** in server.yaml; per-node stream_server sections shallow-overwrite
+    # /**.stream_server in ROS 2 Humble ComposableNode loading and disable streaming.
+    raw = yaml.safe_load(SERVER_CONFIG_PATH.read_text(encoding="utf-8"))
+    assert list(raw.keys()) == ["/**"]
+    common = raw["/**"]["ros__parameters"]
     assert common["general"]["grab_resolution"] == "HD1080"
     assert common["general"]["grab_frame_rate"] == 30
     assert common["stream_server"]["target_framerate"] == 30
     assert common["stream_server"]["stream_enabled"] is True
+    assert common["stream_server"]["codec"] == "H264"
+    assert common["stream_server"]["bitrate"] == 7000
     assert common["depth"]["depth_mode"] == "NONE"
-
-    assert _load_ros_params(SERVER_CONFIG_PATH, "/zed_left/zed_node")["stream_server"]["port"] == 30000
-    assert _load_ros_params(SERVER_CONFIG_PATH, "/zed_center/zed_node")["stream_server"]["port"] == 30004
-    assert _load_ros_params(SERVER_CONFIG_PATH, "/zed_right/zed_node")["stream_server"]["port"] == 30002
 
 
 def test_rviz_exposes_three_camera_overlays_and_frames():
