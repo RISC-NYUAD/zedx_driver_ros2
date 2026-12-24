@@ -10,8 +10,8 @@
     depth_mode: NEURAL
     body_model: HUMAN_BODY_MEDIUM
     body_format: BODY_38
-    confidence_threshold: 65.0
-    overlay_min_confidence: 65.0
+    confidence_threshold: 70.0
+    overlay_min_confidence: 70.0
     overlay_max_skeleton_age_sec: 0.5
     single_body_enabled: true
     single_body_switch_margin: 10.0
