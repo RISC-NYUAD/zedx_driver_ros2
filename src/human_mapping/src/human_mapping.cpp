@@ -20,12 +20,9 @@ const std::vector<std::string> kControlledJoints = {
     "waist_yaw_joint",           "waist_roll_joint",
     "waist_pitch_joint",         "left_shoulder_pitch_joint",
     "left_shoulder_roll_joint",  "left_shoulder_yaw_joint",
-    "left_elbow_joint",          "left_wrist_roll_joint",
-    "left_wrist_pitch_joint",    "left_wrist_yaw_joint",
-    "right_shoulder_pitch_joint","right_shoulder_roll_joint",
-    "right_shoulder_yaw_joint",  "right_elbow_joint",
-    "right_wrist_roll_joint",    "right_wrist_pitch_joint",
-    "right_wrist_yaw_joint",
+    "left_elbow_joint",          "right_shoulder_pitch_joint",
+    "right_shoulder_roll_joint", "right_shoulder_yaw_joint",
+    "right_elbow_joint",
 };
 
 constexpr std::array<const char *, 9> kBodyCapsuleNames = {
@@ -371,7 +368,6 @@ struct G1ArmFK {
   Vec3 u;
   Vec3 f;
   Mat3 r_ua;
-  Mat3 r_el;
 };
 
 G1ArmFK g1ArmFK(bool is_left, double shoulder_pitch, double shoulder_roll,
@@ -391,65 +387,7 @@ G1ArmFK g1ArmFK(bool is_left, double shoulder_pitch, double shoulder_roll,
   const Vec3 p_el = matVec(r_sr, t_sr_sy) + matVec(r_sy, t_sy_el);
   const Mat3 r_el = matMul(r_sy, rotY(elbow));
   return {normalizeOr(p_el, {0.0, 0.0, -1.0}),
-          normalizeOr(matVec(r_el, t_el_wr), {1.0, 0.0, 0.0}), r_sy, r_el};
-}
-
-// Reconstruct world-frame G1 hand basis [distal (+X), robot-left (+Y),
-// radial/index-pinky (+Z)] from BODY_38 rigid palm MCP knuckles (INDEX_1,
-// PINKY_1) and WRIST so open hands and closed fists both track cleanly.
-std::optional<Mat3> buildHandFrameFromKeypoints(const BodyPoints &points,
-                                                int wrist_idx, int index1_idx,
-                                                int pinky1_idx) {
-  if (!validPoint(points[wrist_idx]) || !validPoint(points[index1_idx]) ||
-      !validPoint(points[pinky1_idx])) {
-    return std::nullopt;
-  }
-  const Vec3 wrist = *points[wrist_idx];
-  const Vec3 index1 = *points[index1_idx];
-  const Vec3 pinky1 = *points[pinky1_idx];
-  const Vec3 knuckle_mid = 0.5 * (index1 + pinky1);
-  const Vec3 distal = knuckle_mid - wrist;
-  const double palm_len = norm(distal);
-  if (!std::isfinite(palm_len) || palm_len < 0.035 || palm_len > 0.25) {
-    return std::nullopt;
-  }
-  const auto x_hand = normalize(distal);
-  const Vec3 knuckle_vec = index1 - pinky1;
-  const double knuckle_len = norm(knuckle_vec);
-  if (!x_hand || !std::isfinite(knuckle_len) || knuckle_len < 0.025 ||
-      knuckle_len > 0.18) {
-    return std::nullopt;
-  }
-  const Vec3 z_perp = knuckle_vec - (*x_hand) * dot(knuckle_vec, *x_hand);
-  if (norm(z_perp) < 0.3 * knuckle_len) {
-    return std::nullopt;
-  }
-  const auto z_hand = normalize(z_perp);
-  if (!z_hand) {
-    return std::nullopt;
-  }
-  const auto y_hand = normalize(cross(*z_hand, *x_hand));
-  if (!y_hand) {
-    return std::nullopt;
-  }
-  return matFromCols(*x_hand, *y_hand, *z_hand);
-}
-
-// Exact intrinsic X-Y-Z inversion of G1 wrist chain:
-// R_x(roll) * R_y(pitch) * R_z(yaw) = r_wrist.
-std::array<double, 3> extractWristAngles(const Mat3 &r, double seed_roll) {
-  const double pitch = std::asin(std::clamp(r.m[0][2], -1.0, 1.0));
-  double roll = seed_roll;
-  double yaw = 0.0;
-  if (std::abs(std::cos(pitch)) > 1e-2) {
-    roll = std::atan2(-r.m[1][2], r.m[2][2]);
-    yaw = std::atan2(-r.m[0][1], r.m[0][0]);
-  } else {
-    const double s = r.m[0][2] >= 0.0 ? 1.0 : -1.0;
-    yaw = wrapAngle(std::atan2(r.m[1][0], r.m[1][1]) - s * roll);
-  }
-  return {std::clamp(roll, -1.578, 1.578), std::clamp(pitch, -1.292, 1.292),
-          std::clamp(yaw, -1.292, 1.292)};
+          normalizeOr(matVec(r_el, t_el_wr), {1.0, 0.0, 0.0}), r_sy};
 }
 
 std::optional<double> matHeadingYaw(const Mat3 &r) {
@@ -1382,12 +1320,11 @@ JointAngles estimateJointAngles(
     set(jointIndex(JointIndex::WaistPitch), *waist_pitch);
   }
 
-  // 2. Arms (4 DoF shoulder/elbow) + Wrists (3 DoF roll/pitch/yaw):
+  // 2. Arms (4 DoF shoulder/elbow each):
   // ZED fitted SO(3) + bone direction IK, with automatic fallback to keypoints
   // if orientations are absent or disagree with world keypoints.
   auto estimate_arm = [&](int clavicle_idx, int shoulder_idx, int elbow_idx,
-                          int wrist_idx, int index1_idx, int pinky1_idx,
-                          bool is_left) {
+                          int wrist_idx, bool is_left) {
     const std::size_t base = jointIndex(
         is_left ? JointIndex::LeftShoulderPitch : JointIndex::RightShoulderPitch);
     std::array<double, 4> seed_buf{};
@@ -1399,16 +1336,7 @@ JointAngles estimateJointAngles(
     }
 
     const double side = is_left ? 1.0 : -1.0;
-    const Mat3 r_hand_rest =
-        matFromCols({0.0, side, 0.0}, {0.0, 0.0, side}, {1.0, 0.0, 0.0});
-    const auto r_world_hand_kp =
-        buildHandFrameFromKeypoints(points, wrist_idx, index1_idx, pinky1_idx);
-
-    std::array<double, 4> q_arm{};
-    bool arm_solved = false;
-    bool elbow_valid = false;
-    std::optional<Mat3> r_hand_in_torso;
-
+    bool used_orient = false;
     if (have_orient && orientations->local[shoulder_idx]) {
       const Mat3 r_clav =
           toAnatomical(orientations->local[clavicle_idx], b0, b0_t);
@@ -1443,12 +1371,11 @@ JointAngles estimateJointAngles(
         const Mat3 r_ua_des = matMul(r_ua_human, rotX(side * 0.5 * kPi));
 
         std::optional<Vec3> f_des;
-        std::optional<Mat3> r_fa_human;
         if (orientations->local[elbow_idx]) {
           const Mat3 r_el =
               toAnatomical(orientations->local[elbow_idx], b0, b0_t);
-          r_fa_human = matMul(r_ua_human, r_el);
-          f_des = normalize(matVec(*r_fa_human, rest_arm));
+          const Mat3 r_fa_human = matMul(r_ua_human, r_el);
+          f_des = normalize(matVec(r_fa_human, rest_arm));
         } else if (r_world_torso_true && validPoint(points[elbow_idx]) &&
                    validPoint(points[wrist_idx])) {
           const Vec3 forearm = *points[wrist_idx] - *points[elbow_idx];
@@ -1460,98 +1387,50 @@ JointAngles estimateJointAngles(
           }
         }
 
-        q_arm = solveArmIK(is_left, u_des, f_des, &r_ua_des, arm_seed);
+        const auto q_arm =
+            solveArmIK(is_left, u_des, f_des, &r_ua_des, arm_seed);
         set(base + 0, q_arm[0]);
         set(base + 1, q_arm[1]);
         set(base + 2, q_arm[2]);
-        elbow_valid = f_des.has_value() || arm_seed != nullptr;
-        if (elbow_valid) {
+        if (f_des || arm_seed) {
           set(base + 3, q_arm[3]);
         }
-        arm_solved = true;
-
-        // Hand / wrist orientation in torso frame.
-        if (r_fa_human) {
-          const bool has_wr_quat = orientations->local[wrist_idx].has_value();
-          const bool wr_is_identity =
-              !has_wr_quat ||
-              std::abs(orientations->local[wrist_idx]->w) > 0.99999;
-          const Mat3 r_wr =
-              toAnatomical(orientations->local[wrist_idx], b0, b0_t);
-          const Mat3 r_hand_orient =
-              matMul(matMul(*r_fa_human, r_wr), r_hand_rest);
-
-          if (r_world_hand_kp && r_world_torso_true) {
-            const Mat3 r_hand_kp =
-                matMul(matTranspose(*r_world_torso_true), *r_world_hand_kp);
-            const double x_align =
-                dot(matCol(r_hand_orient, 0), matCol(r_hand_kp, 0));
-            const double z_align =
-                dot(matCol(r_hand_orient, 2), matCol(r_hand_kp, 2));
-            if (wr_is_identity || x_align < 0.35 || z_align < 0.35) {
-              r_hand_in_torso = r_hand_kp;
-            } else {
-              r_hand_in_torso = r_hand_orient;
-            }
-          } else if (has_wr_quat) {
-            r_hand_in_torso = r_hand_orient;
-          }
-        }
+        used_orient = true;
       }
     }
 
-    if (!arm_solved && torso_frame && validPoint(points[elbow_idx])) {
-      const Vec3 upper = *points[elbow_idx] - *points[shoulder_idx];
-      const double upper_len = norm(upper);
-      if (std::isfinite(upper_len) && upper_len >= kMinUpperArmM &&
-          upper_len <= kMaxUpperArmM) {
-        const Vec3 u_des =
-            toTorsoFrame(*torso_frame, upper * (1.0 / upper_len));
+    if (used_orient || !torso_frame || !validPoint(points[elbow_idx])) {
+      return;
+    }
+    const Vec3 upper = *points[elbow_idx] - *points[shoulder_idx];
+    const double upper_len = norm(upper);
+    if (!std::isfinite(upper_len) || upper_len < kMinUpperArmM ||
+        upper_len > kMaxUpperArmM) {
+      return;
+    }
+    const Vec3 u_des = toTorsoFrame(*torso_frame, upper * (1.0 / upper_len));
 
-        std::optional<Vec3> f_des;
-        if (validPoint(points[wrist_idx])) {
-          const Vec3 forearm = *points[wrist_idx] - *points[elbow_idx];
-          const double fore_len = norm(forearm);
-          if (std::isfinite(fore_len) && fore_len >= kMinForearmM &&
-              fore_len <= kMaxForearmM) {
-            f_des = toTorsoFrame(*torso_frame, forearm * (1.0 / fore_len));
-          }
-        }
-
-        q_arm = solveArmIK(is_left, u_des, f_des, nullptr, arm_seed);
-        set(base + 0, q_arm[0]);
-        set(base + 1, q_arm[1]);
-        elbow_valid = f_des.has_value() || arm_seed != nullptr;
-        if (elbow_valid) {
-          set(base + 2, q_arm[2]);
-          set(base + 3, q_arm[3]);
-        }
-        arm_solved = true;
+    std::optional<Vec3> f_des;
+    if (validPoint(points[wrist_idx])) {
+      const Vec3 forearm = *points[wrist_idx] - *points[elbow_idx];
+      const double fore_len = norm(forearm);
+      if (std::isfinite(fore_len) && fore_len >= kMinForearmM &&
+          fore_len <= kMaxForearmM) {
+        f_des = toTorsoFrame(*torso_frame, forearm * (1.0 / fore_len));
       }
     }
 
-    if (!r_hand_in_torso && r_world_hand_kp && r_world_torso_true) {
-      r_hand_in_torso =
-          matMul(matTranspose(*r_world_torso_true), *r_world_hand_kp);
-    }
-
-    if (arm_solved && elbow_valid && r_hand_in_torso) {
-      const auto fk_solved =
-          g1ArmFK(is_left, q_arm[0], q_arm[1], q_arm[2], q_arm[3]);
-      const Mat3 r_wrist_g1 =
-          matMul(matTranspose(fk_solved.r_el), *r_hand_in_torso);
-      const double seed_roll = q_seed ? (*q_seed)[base + 4] : 0.0;
-      const auto q_wrist = extractWristAngles(r_wrist_g1, seed_roll);
-      set(base + 4, q_wrist[0]);
-      set(base + 5, q_wrist[1]);
-      set(base + 6, q_wrist[2]);
+    const auto q_arm = solveArmIK(is_left, u_des, f_des, nullptr, arm_seed);
+    set(base + 0, q_arm[0]);
+    set(base + 1, q_arm[1]);
+    if (f_des || arm_seed) {
+      set(base + 2, q_arm[2]);
+      set(base + 3, q_arm[3]);
     }
   };
 
-  estimate_arm(kLeftClavicle, kLeftShoulder, kLeftElbow, kLeftWrist,
-               kLeftHandIndex1, kLeftHandPinky1, true);
-  estimate_arm(kRightClavicle, kRightShoulder, kRightElbow, kRightWrist,
-               kRightHandIndex1, kRightHandPinky1, false);
+  estimate_arm(kLeftClavicle, kLeftShoulder, kLeftElbow, kLeftWrist, true);
+  estimate_arm(kRightClavicle, kRightShoulder, kRightElbow, kRightWrist, false);
   return result;
 }
 
@@ -2282,11 +2161,10 @@ HumanMappingNode::HumanMappingNode(const rclcpp::NodeOptions &options)
 
   joint_names_ = declare_parameter<std::vector<std::string>>("joint_names",
                                                              kControlledJoints);
-  q_home_ = vectorToArray(
-      declare_parameter<std::vector<double>>(
-          "q_home", {0.0, 0.0, 0.0, 0.35, 0.18, 0.0, 0.87, 0.0, 0.0, 0.0,
-                     0.35, -0.18, 0.0, 0.87, 0.0, 0.0, 0.0}),
-      "q_home");
+  q_home_ = vectorToArray(declare_parameter<std::vector<double>>(
+                              "q_home", {0.0, 0.0, 0.0, 0.35, 0.18, 0.0, 0.87,
+                                         0.35, -0.18, 0.0, 0.87}),
+                          "q_home");
   signs_ = vectorToArray(
       declare_parameter<std::vector<double>>(
           "signs", std::vector<double>(kNumJoints, 1.0)),
@@ -2302,15 +2180,12 @@ HumanMappingNode::HumanMappingNode(const rclcpp::NodeOptions &options)
   q_min_ = vectorToArray(
       declare_parameter<std::vector<double>>(
           "q_min", {-2.094, -0.416, -0.416, -2.471, -1.271, -2.094, -0.838,
-                    -1.578, -1.292, -1.292, -2.471, -1.801, -2.094, -0.838,
-                    -1.578, -1.292, -1.292}),
+                    -2.471, -1.801, -2.094, -0.838}),
       "q_min");
-  q_max_ = vectorToArray(
-      declare_parameter<std::vector<double>>(
-          "q_max", {2.094, 0.416, 0.416, 2.136, 1.801, 2.094, 1.676,
-                    1.578, 1.292, 1.292, 2.136, 1.271, 2.094, 1.676,
-                    1.578, 1.292, 1.292}),
-      "q_max");
+  q_max_ = vectorToArray(declare_parameter<std::vector<double>>(
+                             "q_max", {2.094, 0.416, 0.416, 2.136, 1.801, 2.094,
+                                       1.676, 2.136, 1.271, 2.094, 1.676}),
+                         "q_max");
 
   human_radius_scale_ = declare_parameter<double>("human_radius_scale", 1.5);
   torso_radius_ = declare_parameter<double>("torso_radius", 0.10);

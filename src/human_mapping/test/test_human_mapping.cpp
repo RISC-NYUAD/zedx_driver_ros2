@@ -28,9 +28,6 @@ constexpr std::size_t kLeftShoulderRoll =
 constexpr std::size_t kLeftShoulderYaw =
     jointIndex(JointIndex::LeftShoulderYaw);
 constexpr std::size_t kLeftElbowPitch = jointIndex(JointIndex::LeftElbow);
-constexpr std::size_t kLeftWristRoll = jointIndex(JointIndex::LeftWristRoll);
-constexpr std::size_t kLeftWristPitch = jointIndex(JointIndex::LeftWristPitch);
-constexpr std::size_t kLeftWristYaw = jointIndex(JointIndex::LeftWristYaw);
 constexpr std::size_t kRightShoulderPitch =
     jointIndex(JointIndex::RightShoulderPitch);
 constexpr std::size_t kRightShoulderRoll =
@@ -38,10 +35,6 @@ constexpr std::size_t kRightShoulderRoll =
 constexpr std::size_t kRightShoulderYaw =
     jointIndex(JointIndex::RightShoulderYaw);
 constexpr std::size_t kRightElbowPitch = jointIndex(JointIndex::RightElbow);
-constexpr std::size_t kRightWristRoll = jointIndex(JointIndex::RightWristRoll);
-constexpr std::size_t kRightWristPitch =
-    jointIndex(JointIndex::RightWristPitch);
-constexpr std::size_t kRightWristYaw = jointIndex(JointIndex::RightWristYaw);
 
 double radians(double degrees) { return degrees * kPi / 180.0; }
 
@@ -1239,25 +1232,21 @@ TEST_F(HumanMappingNodeDefaultsTest, MatchesG1MimicContract) {
       "waist_yaw_joint",           "waist_roll_joint",
       "waist_pitch_joint",         "left_shoulder_pitch_joint",
       "left_shoulder_roll_joint",  "left_shoulder_yaw_joint",
-      "left_elbow_joint",          "left_wrist_roll_joint",
-      "left_wrist_pitch_joint",    "left_wrist_yaw_joint",
-      "right_shoulder_pitch_joint","right_shoulder_roll_joint",
-      "right_shoulder_yaw_joint",  "right_elbow_joint",
-      "right_wrist_roll_joint",    "right_wrist_pitch_joint",
-      "right_wrist_yaw_joint",
+      "left_elbow_joint",          "right_shoulder_pitch_joint",
+      "right_shoulder_roll_joint", "right_shoulder_yaw_joint",
+      "right_elbow_joint",
   };
   EXPECT_EQ(node->get_parameter("joint_names").as_string_array(),
             expected_names);
 
-  const std::vector<double> expected_home = {
-      0.0,  0.0,  0.0,  0.35, 0.18, 0.0, 0.87, 0.0, 0.0, 0.0,
-      0.35, -0.18, 0.0, 0.87, 0.0,  0.0, 0.0};
-  const std::vector<double> expected_min = {
-      -2.094, -0.416, -0.416, -2.471, -1.271, -2.094, -0.838, -1.578, -1.292,
-      -1.292, -2.471, -1.801, -2.094, -0.838, -1.578, -1.292, -1.292};
-  const std::vector<double> expected_max = {
-      2.094, 0.416, 0.416, 2.136, 1.801, 2.094, 1.676, 1.578, 1.292,
-      1.292, 2.136, 1.271, 2.094, 1.676, 1.578, 1.292, 1.292};
+  const std::vector<double> expected_home = {0.0,  0.0,  0.0,   0.35, 0.18, 0.0,
+                                             0.87, 0.35, -0.18, 0.0,  0.87};
+  const std::vector<double> expected_min = {-2.094, -0.416, -0.416, -2.471,
+                                            -1.271, -2.094, -0.838, -2.471,
+                                            -1.801, -2.094, -0.838};
+  const std::vector<double> expected_max = {2.094, 0.416, 0.416, 2.136,
+                                            1.801, 2.094, 1.676, 2.136,
+                                            1.271, 2.094, 1.676};
   const std::vector<double> expected_signs(kNumJoints, 1.0);
   const std::vector<double> expected_gains(kNumJoints, 1.0);
   const std::vector<double> expected_bias(kNumJoints, 0.0);
@@ -1916,13 +1905,11 @@ Quat matToQuat(const TestMat3 &r) {
 }
 
 // Build a synthetic ZED BODY_38 PoseArray matching an exact G1 upper-body pose
-// (including 3-DoF wrists) expressed in a ZED coordinate system with basis b0.
+// expressed in a ZED coordinate system whose T-pose basis is b0.
 PoseArray makeFittedBody38PoseArray(
     const TestMat3 &b0, double world_yaw, double waist_yaw, double waist_roll,
     double waist_pitch, const std::array<double, 4> &q_left,
-    const std::array<double, 4> &q_right, bool include_local_positions = true,
-    const std::array<double, 3> &q_lwrist = {0.0, 0.0, 0.0},
-    const std::array<double, 3> &q_rwrist = {0.0, 0.0, 0.0}) {
+    const std::array<double, 4> &q_right, bool include_local_positions = true) {
   const TestMat3 b0_t = testTranspose(b0);
   auto to_zed = [&](const TestMat3 &r_anat) -> Quat {
     return matToQuat(testMul(b0, testMul(r_anat, b0_t)));
@@ -1957,17 +1944,15 @@ PoseArray makeFittedBody38PoseArray(
                                    : Vec3{0.0, 0.0, 0.0},
            to_zed(r_waist));
 
-  auto set_arm = [&](bool is_left, int sh_idx, int el_idx, int wr_idx,
-                     const std::array<double, 4> &q,
-                     const std::array<double, 3> &qw) {
+  auto set_arm = [&](bool is_left, int sh_idx, int el_idx,
+                     const std::array<double, 4> &q) {
     const double side = is_left ? 1.0 : -1.0;
     const double tilt = side * 0.27931;
-    // Exact G1 shoulder_yaw_link and elbow_link orientations from URDF.
+    // Exact G1 shoulder_yaw_link orientation from URDF.
     const TestMat3 r_ua_g1 =
         testMul(testRotX(tilt),
                 testMul(testRotY(q[0]),
                         testMul(testRotX(q[1] - tilt), testRotZ(q[2]))));
-    const TestMat3 r_el_g1 = testMul(r_ua_g1, testRotY(q[3]));
     // Human upper arm relative to ZED T-pose.
     const TestMat3 r_ua_human = testMul(r_ua_g1, testRotX(-side * 0.5 * kPi));
     // Elbow local rotation in ZED matching G1's exact elbow link geometry.
@@ -1976,29 +1961,14 @@ PoseArray makeFittedBody38PoseArray(
     const Vec3 f_in_ua = testMatVec(testTranspose(r_ua_g1), f_g1);
     const double bend_from_straight = std::atan2(f_in_ua.x, -f_in_ua.z);
     const TestMat3 r_el_human = testRotZ(-side * bend_from_straight);
-    const TestMat3 r_fa_human = testMul(r_ua_human, r_el_human);
-    // Exact G1 hand orientation = r_el_g1 * rotX(wr) * rotY(wp) * rotZ(wy).
-    const TestMat3 r_hand_g1 =
-        testMul(r_el_g1,
-                testMul(testRotX(qw[0]),
-                        testMul(testRotY(qw[1]), testRotZ(qw[2]))));
-    const TestMat3 r_hand_rest = {
-        {{0.0, 0.0, 1.0}, {side, 0.0, 0.0}, {0.0, side, 0.0}}};
-    const TestMat3 r_wr_human =
-        testMul(testTranspose(r_fa_human),
-                testMul(r_hand_g1, testTranspose(r_hand_rest)));
     set_pose(msg.poses[sh_idx], {0.0, 0.0, 0.0}, to_zed(r_ua_human));
     set_pose(msg.poses[el_idx],
              include_local_positions ? testMatVec(b0, {0.0, side * 0.26, 0.0})
                                      : Vec3{0.0, 0.0, 0.0},
              to_zed(r_el_human));
-    set_pose(msg.poses[wr_idx],
-             include_local_positions ? testMatVec(b0, {0.0, side * 0.25, 0.0})
-                                     : Vec3{0.0, 0.0, 0.0},
-             to_zed(r_wr_human));
   };
-  set_arm(true, kLeftShoulder, kLeftElbow, kLeftWrist, q_left, q_lwrist);
-  set_arm(false, kRightShoulder, kRightElbow, kRightWrist, q_right, q_rwrist);
+  set_arm(true, kLeftShoulder, kLeftElbow, q_left);
+  set_arm(false, kRightShoulder, kRightElbow, q_right);
   return msg;
 }
 
@@ -2014,11 +1984,9 @@ TEST(BodyOrientations, RetargetsCoupledArmsWaistAndStraightArmTwistAcrossFrames)
   }};
 
   const std::array<double, 4> q_left{-0.9, 0.55, 0.45, 0.15};
-  const std::array<double, 3> q_lwrist{0.85, -0.45, 0.35};
   // Right arm is nearly straight (elbow=1.42) with strong humeral yaw (-0.75):
   // keypoint-only IK cannot observe shoulder_yaw here, but SO(3) IK must!
   const std::array<double, 4> q_right{-0.3, -0.4, -0.75, 1.42};
-  const std::array<double, 3> q_rwrist{-0.95, 0.50, -0.40};
   const double waist_yaw = 0.35;
   const double waist_roll = -0.15;
   const double waist_pitch = 0.20;
@@ -2026,7 +1994,7 @@ TEST(BodyOrientations, RetargetsCoupledArmsWaistAndStraightArmTwistAcrossFrames)
   for (const auto &[name, b0] : bases) {
     const PoseArray poses_msg = makeFittedBody38PoseArray(
         b0, radians(65.0), waist_yaw, waist_roll, waist_pitch, q_left, q_right,
-        true, q_lwrist, q_rwrist);
+        true);
     const BodyOrientations orient =
         canonicalBodyOrientations(poses_msg, 0, 1, 2);
     ASSERT_TRUE(orient.hasAny()) << name;
@@ -2043,16 +2011,10 @@ TEST(BodyOrientations, RetargetsCoupledArmsWaistAndStraightArmTwistAcrossFrames)
     EXPECT_NEAR(out.values[kLeftShoulderRoll], q_left[1], 0.02) << name;
     EXPECT_NEAR(out.values[kLeftShoulderYaw], q_left[2], 0.02) << name;
     EXPECT_NEAR(out.values[kLeftElbowPitch], q_left[3], 0.08) << name;
-    EXPECT_NEAR(out.values[kLeftWristRoll], q_lwrist[0], 0.04) << name;
-    EXPECT_NEAR(out.values[kLeftWristPitch], q_lwrist[1], 0.04) << name;
-    EXPECT_NEAR(out.values[kLeftWristYaw], q_lwrist[2], 0.04) << name;
     EXPECT_NEAR(out.values[kRightShoulderPitch], q_right[0], 0.02) << name;
     EXPECT_NEAR(out.values[kRightShoulderRoll], q_right[1], 0.02) << name;
     EXPECT_NEAR(out.values[kRightShoulderYaw], q_right[2], 0.04) << name;
     EXPECT_NEAR(out.values[kRightElbowPitch], q_right[3], 0.08) << name;
-    EXPECT_NEAR(out.values[kRightWristRoll], q_rwrist[0], 0.04) << name;
-    EXPECT_NEAR(out.values[kRightWristPitch], q_rwrist[1], 0.04) << name;
-    EXPECT_NEAR(out.values[kRightWristYaw], q_rwrist[2], 0.04) << name;
   }
 
   // Fallback basis detection without local_position_per_joint using world hips.
@@ -2074,8 +2036,6 @@ TEST(BodyOrientations, WaistYawUsesShoulderBaselineWhenZedSpineDoesNotTwist) {
   // 40 deg AND arm yaw is compensated so arms do not double-count the twist.
   const double twist = radians(40.0);
   BodyPoints pts = makePose(twist); // Pelvis faces +Y, shoulders turned +40 deg.
-  // Place left arm straight down, forearm forward in twisted torso frame
-  // (so in world frame the forearm points along +Y rotated by +40 deg).
   // Meanwhile ZED spine orientations stay at waist_yaw = 0, so ZED's shoulder
   // orientation includes the +40 deg rotation relative to the untwisted spine.
   const PoseArray untwisted_spine = makeFittedBody38PoseArray(
@@ -2091,68 +2051,6 @@ TEST(BodyOrientations, WaistYawUsesShoulderBaselineWhenZedSpineDoesNotTwist) {
   // to the twisted torso should be ~0 (not +40 deg!).
   ASSERT_TRUE(out.valid[kLeftShoulderYaw]);
   EXPECT_NEAR(out.values[kLeftShoulderYaw], 0.0, 0.04);
-}
-
-TEST(BodyOrientations, WristKeypointsTrackAllThreeDofsWhenWristQuatIsIdentity) {
-  // Standing pose facing +Y (world fwd=+Y, left=-X, up=+Z), arms at exact G1
-  // zero pose so elbow_link aligns with torso_link (r_el = I).
-  BodyPoints pts = makePose();
-  setArmFromG1Shoulder(pts, true, 0.0, 0.0, 0.0, 0.0);
-  setArmFromG1Shoulder(pts, false, 0.0, 0.0, 0.0, 0.0);
-  // Exact G1 hand orientation in world frame for desired wrist angles:
-  // torso_world = matFromCols(fwd=(0,1,0), left=(-1,0,0), up=(0,0,1)) = rotZ(+pi/2).
-  const std::array<double, 3> q_lw{0.75, -0.35, 0.45};
-  const std::array<double, 3> q_rw{-0.80, 0.40, -0.30};
-  const TestMat3 r_torso_world = testRotZ(kPi / 2.0);
-  auto set_hand_kps = [&](int wr_idx, int idx1, int pinky1,
-                          const std::array<double, 3> &qw) {
-    const TestMat3 r_w =
-        testMul(testRotX(qw[0]), testMul(testRotY(qw[1]), testRotZ(qw[2])));
-    const TestMat3 r_hand_world = testMul(r_torso_world, r_w);
-    const Vec3 x_dir = {r_hand_world.m[0][0], r_hand_world.m[1][0],
-                        r_hand_world.m[2][0]};
-    const Vec3 z_dir = {r_hand_world.m[0][2], r_hand_world.m[1][2],
-                        r_hand_world.m[2][2]};
-    const Vec3 wr = *pts[wr_idx];
-    // INDEX_1 at +0.11*x + 0.035*z, PINKY_1 at +0.11*x - 0.035*z (rigid palm).
-    pts[idx1] = wr + x_dir * 0.11 + z_dir * 0.035;
-    pts[pinky1] = wr + x_dir * 0.11 - z_dir * 0.035;
-  };
-  set_hand_kps(kLeftWrist, kLeftHandIndex1, kLeftHandPinky1, q_lw);
-  set_hand_kps(kRightWrist, kRightHandIndex1, kRightHandPinky1, q_rw);
-
-  // Case 1: Keypoint-only BODY_38 (no orientations at all).
-  const JointAngles kp_only = estimateJointAngles(pts);
-  EXPECT_NEAR(kp_only.values[kLeftWristRoll], q_lw[0], 0.05);
-  EXPECT_NEAR(kp_only.values[kLeftWristPitch], q_lw[1], 0.05);
-  EXPECT_NEAR(kp_only.values[kLeftWristYaw], q_lw[2], 0.05);
-  EXPECT_NEAR(kp_only.values[kRightWristRoll], q_rw[0], 0.05);
-  EXPECT_NEAR(kp_only.values[kRightWristPitch], q_rw[1], 0.05);
-  EXPECT_NEAR(kp_only.values[kRightWristYaw], q_rw[2], 0.05);
-
-  // Case 2: Orientations present, but ZED left local[LEFT/RIGHT_WRIST] at
-  // identity (0,0,0,1): must automatically use hand keypoints!
-  PoseArray id_wrists = makeFittedBody38PoseArray(
-      testIdentity(), kPi / 2.0, 0.0, 0.0, 0.0,
-      {0.0, 0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 0.0}, true);
-  id_wrists.poses[kLeftWrist].orientation.x = 0.0;
-  id_wrists.poses[kLeftWrist].orientation.y = 0.0;
-  id_wrists.poses[kLeftWrist].orientation.z = 0.0;
-  id_wrists.poses[kLeftWrist].orientation.w = 1.0;
-  id_wrists.poses[kRightWrist].orientation.x = 0.0;
-  id_wrists.poses[kRightWrist].orientation.y = 0.0;
-  id_wrists.poses[kRightWrist].orientation.z = 0.0;
-  id_wrists.poses[kRightWrist].orientation.w = 1.0;
-  const BodyOrientations orient =
-      canonicalBodyOrientations(id_wrists, 0, 1, 2);
-
-  const JointAngles fused = estimateJointAngles(pts, nullptr, &orient);
-  EXPECT_NEAR(fused.values[kLeftWristRoll], q_lw[0], 0.05);
-  EXPECT_NEAR(fused.values[kLeftWristPitch], q_lw[1], 0.05);
-  EXPECT_NEAR(fused.values[kLeftWristYaw], q_lw[2], 0.05);
-  EXPECT_NEAR(fused.values[kRightWristRoll], q_rw[0], 0.05);
-  EXPECT_NEAR(fused.values[kRightWristPitch], q_rw[1], 0.05);
-  EXPECT_NEAR(fused.values[kRightWristYaw], q_rw[2], 0.05);
 }
 
 TEST(BodyOrientations, CorruptedOrientationsAutomaticallyFallBackToKeypoints) {
@@ -2231,9 +2129,7 @@ TEST_F(HumanMappingNodeOutputTest,
   // Standing facing +Y in world frame with a straight right arm rotated by
   // humeral yaw = -0.65 rad (unobservable from keypoints alone).
   const std::array<double, 4> q_left{-0.85, 0.50, 0.35, 0.20};
-  const std::array<double, 3> q_lwrist{0.60, -0.30, 0.20};
   const std::array<double, 4> q_right{-0.25, -0.35, -0.65, 1.385};
-  const std::array<double, 3> q_rwrist{-0.55, 0.25, -0.30};
   BodyPoints pts = makePose();
   setArmFromG1Shoulder(pts, true, q_left[0], q_left[1], q_left[2], q_left[3]);
   setArmFromG1Shoulder(pts, false, q_right[0], q_right[1], q_right[2],
@@ -2247,8 +2143,7 @@ TEST_F(HumanMappingNodeOutputTest,
   obj.skeleton_available = true;
 
   PoseArray poses_msg = makeFittedBody38PoseArray(
-      testIdentity(), kPi / 2.0, 0.0, 0.0, 0.0, q_left, q_right, true,
-      q_lwrist, q_rwrist);
+      testIdentity(), kPi / 2.0, 0.0, 0.0, 0.0, q_left, q_right, true);
   poses_msg.header.frame_id = "test_world";
 
   joints_.clear();
@@ -2278,11 +2173,7 @@ TEST_F(HumanMappingNodeOutputTest,
   EXPECT_GT(max_vel_seen, 0.2); // Published non-zero smooth velocity during glide.
   EXPECT_NEAR(jointPosition(last, "left_shoulder_pitch_joint"), q_left[0], 0.05);
   EXPECT_NEAR(jointPosition(last, "left_shoulder_roll_joint"), q_left[1], 0.05);
-  EXPECT_NEAR(jointPosition(last, "left_wrist_roll_joint"), q_lwrist[0], 0.08);
-  EXPECT_NEAR(jointPosition(last, "left_wrist_pitch_joint"), q_lwrist[1], 0.08);
   EXPECT_NEAR(jointPosition(last, "right_shoulder_yaw_joint"), q_right[2], 0.08);
-  EXPECT_NEAR(jointPosition(last, "right_wrist_roll_joint"), q_rwrist[0], 0.08);
-  EXPECT_NEAR(jointPosition(last, "right_wrist_yaw_joint"), q_rwrist[2], 0.08);
 }
 
 } // namespace
