@@ -20,9 +20,12 @@ const std::vector<std::string> kControlledJoints = {
     "waist_yaw_joint",           "waist_roll_joint",
     "waist_pitch_joint",         "left_shoulder_pitch_joint",
     "left_shoulder_roll_joint",  "left_shoulder_yaw_joint",
-    "left_elbow_joint",          "right_shoulder_pitch_joint",
-    "right_shoulder_roll_joint", "right_shoulder_yaw_joint",
-    "right_elbow_joint",
+    "left_elbow_joint",          "left_wrist_roll_joint",
+    "left_wrist_pitch_joint",    "left_wrist_yaw_joint",
+    "right_shoulder_pitch_joint","right_shoulder_roll_joint",
+    "right_shoulder_yaw_joint",  "right_elbow_joint",
+    "right_wrist_roll_joint",    "right_wrist_pitch_joint",
+    "right_wrist_yaw_joint",
 };
 
 constexpr std::array<const char *, 9> kBodyCapsuleNames = {
@@ -318,16 +321,10 @@ std::optional<TorsoFrame> buildTorsoFrame(const BodyPoints &points) {
   if (!shoulder_left) {
     return std::nullopt;
   }
-  Vec3 raw_left = *shoulder_left;
-  if (validPoint(points[kLeftClavicle]) && validPoint(points[kRightClavicle]) &&
-      norm(*points[kLeftClavicle] - *points[kRightClavicle]) >= 0.06) {
-    if (const auto clav_left =
-            normalize(*points[kLeftClavicle] - *points[kRightClavicle])) {
-      raw_left = 0.65 * (*clav_left) + 0.35 * (*shoulder_left);
-    }
-  }
+  // Use the full shoulder baseline for horizontal yaw; projecting orthogonal to
+  // the spine-based torso_up already rejects vertical shoulder shrugs.
   const auto torso_left =
-      normalize(raw_left - (*torso_up) * dot(raw_left, *torso_up));
+      normalize(*shoulder_left - (*torso_up) * dot(*shoulder_left, *torso_up));
   if (!torso_left) {
     return std::nullopt;
   }
@@ -374,6 +371,7 @@ struct G1ArmFK {
   Vec3 u;
   Vec3 f;
   Mat3 r_ua;
+  Mat3 r_el;
 };
 
 G1ArmFK g1ArmFK(bool is_left, double shoulder_pitch, double shoulder_roll,
@@ -393,7 +391,77 @@ G1ArmFK g1ArmFK(bool is_left, double shoulder_pitch, double shoulder_roll,
   const Vec3 p_el = matVec(r_sr, t_sr_sy) + matVec(r_sy, t_sy_el);
   const Mat3 r_el = matMul(r_sy, rotY(elbow));
   return {normalizeOr(p_el, {0.0, 0.0, -1.0}),
-          normalizeOr(matVec(r_el, t_el_wr), {1.0, 0.0, 0.0}), r_sy};
+          normalizeOr(matVec(r_el, t_el_wr), {1.0, 0.0, 0.0}), r_sy, r_el};
+}
+
+// Reconstruct world-frame G1 hand basis [distal (+X), robot-left (+Y),
+// radial/index-pinky (+Z)] from BODY_38 rigid palm MCP knuckles (INDEX_1,
+// PINKY_1) and WRIST so open hands and closed fists both track cleanly.
+std::optional<Mat3> buildHandFrameFromKeypoints(const BodyPoints &points,
+                                                int wrist_idx, int index1_idx,
+                                                int pinky1_idx) {
+  if (!validPoint(points[wrist_idx]) || !validPoint(points[index1_idx]) ||
+      !validPoint(points[pinky1_idx])) {
+    return std::nullopt;
+  }
+  const Vec3 wrist = *points[wrist_idx];
+  const Vec3 index1 = *points[index1_idx];
+  const Vec3 pinky1 = *points[pinky1_idx];
+  const Vec3 knuckle_mid = 0.5 * (index1 + pinky1);
+  const Vec3 distal = knuckle_mid - wrist;
+  const double palm_len = norm(distal);
+  if (!std::isfinite(palm_len) || palm_len < 0.035 || palm_len > 0.25) {
+    return std::nullopt;
+  }
+  const auto x_hand = normalize(distal);
+  const Vec3 knuckle_vec = index1 - pinky1;
+  const double knuckle_len = norm(knuckle_vec);
+  if (!x_hand || !std::isfinite(knuckle_len) || knuckle_len < 0.025 ||
+      knuckle_len > 0.18) {
+    return std::nullopt;
+  }
+  const Vec3 z_perp = knuckle_vec - (*x_hand) * dot(knuckle_vec, *x_hand);
+  if (norm(z_perp) < 0.3 * knuckle_len) {
+    return std::nullopt;
+  }
+  const auto z_hand = normalize(z_perp);
+  if (!z_hand) {
+    return std::nullopt;
+  }
+  const auto y_hand = normalize(cross(*z_hand, *x_hand));
+  if (!y_hand) {
+    return std::nullopt;
+  }
+  return matFromCols(*x_hand, *y_hand, *z_hand);
+}
+
+// Exact intrinsic X-Y-Z inversion of G1 wrist chain:
+// R_x(roll) * R_y(pitch) * R_z(yaw) = r_wrist.
+std::array<double, 3> extractWristAngles(const Mat3 &r, double seed_roll) {
+  const double pitch = std::asin(std::clamp(r.m[0][2], -1.0, 1.0));
+  double roll = seed_roll;
+  double yaw = 0.0;
+  if (std::abs(std::cos(pitch)) > 1e-2) {
+    roll = std::atan2(-r.m[1][2], r.m[2][2]);
+    yaw = std::atan2(-r.m[0][1], r.m[0][0]);
+  } else {
+    const double s = r.m[0][2] >= 0.0 ? 1.0 : -1.0;
+    yaw = wrapAngle(std::atan2(r.m[1][0], r.m[1][1]) - s * roll);
+  }
+  return {std::clamp(roll, -1.578, 1.578), std::clamp(pitch, -1.292, 1.292),
+          std::clamp(yaw, -1.292, 1.292)};
+}
+
+std::optional<double> matHeadingYaw(const Mat3 &r) {
+  const Vec3 fwd = matCol(r, 0);
+  if (std::hypot(fwd.x, fwd.y) >= 0.25) {
+    return std::atan2(fwd.y, fwd.x);
+  }
+  const Vec3 left = matCol(r, 1);
+  if (std::hypot(left.x, left.y) >= 0.25) {
+    return std::atan2(-left.x, left.y);
+  }
+  return std::nullopt;
 }
 
 // Residual weight on full 3D upper-arm orientation from ZED body fitting.
@@ -1194,14 +1262,15 @@ JointAngles estimateJointAngles(
                toAnatomical(orientations->local[kSpine3], b0, b0_t)));
   }
 
-  std::optional<Mat3> r_world_torso;
+  std::optional<Mat3> r_world_spine3;
+  std::optional<Mat3> r_world_pelvis;
   bool torso_orient_consistent = false;
   if (have_orient && orientations->global_root) {
-    const Mat3 r_world_pelvis = matMul(quatToMat(*orientations->global_root), b0);
-    r_world_torso = matMul(r_world_pelvis, r_spine_anat);
+    r_world_pelvis = matMul(quatToMat(*orientations->global_root), b0);
+    r_world_spine3 = matMul(*r_world_pelvis, r_spine_anat);
     torso_orient_consistent = true;
     if (torso_frame) {
-      const double up_align = dot(matCol(*r_world_torso, 2), torso_frame->up);
+      const double up_align = dot(matCol(*r_world_spine3, 2), torso_frame->up);
       if (up_align < 0.35) {
         torso_orient_consistent = false;
       }
@@ -1209,39 +1278,63 @@ JointAngles estimateJointAngles(
   }
 
   // 1. Waist (3 DoF): exact intrinsic Z-X-Y decomposition matching G1 URDF.
-  bool waist_solved = false;
-  if (have_orient && (has_spine_orient || orientations->global_root)) {
-    std::optional<Mat3> r_waist;
-    if (orientations->global_root && torso_orient_consistent && r_world_torso) {
-      const Mat3 r_world_pelvis =
-          matMul(quatToMat(*orientations->global_root), b0);
-      const Vec3 pel_fwd = matCol(r_world_pelvis, 0);
-      const Vec3 pel_left = matCol(r_world_pelvis, 1);
-      std::optional<double> pelvis_yaw;
-      if (std::hypot(pel_fwd.x, pel_fwd.y) >= 0.25) {
-        pelvis_yaw = std::atan2(pel_fwd.y, pel_fwd.x);
-      } else if (std::hypot(pel_left.x, pel_left.y) >= 0.25) {
-        pelvis_yaw = std::atan2(-pel_left.x, pel_left.y);
-      }
-      if (pelvis_yaw) {
-        // Gravity-levelled pelvis frame matches G1's upright balance policy.
-        r_waist = matMul(rotZ(-(*pelvis_yaw)), *r_world_torso);
-      }
-    } else if (has_spine_orient && !orientations->global_root) {
-      r_waist = r_spine_anat;
+  // ZED BODY_38 spine fitting tracks roll/pitch lean well along the 1D spine
+  // chain but heavily regularizes axial spine yaw toward zero, so prefer the
+  // wide-baseline 3D shoulder vs hip horizontal lines for waist_yaw whenever
+  // keypoints are visible and keep arm orientations consistent via the true
+  // world torso frame r_world_torso_true.
+  const auto kp_hip_yaw = lineHeadingYaw(points[kLeftHip], points[kRightHip]);
+  const auto kp_shoulder_yaw =
+      lineHeadingYaw(points[kLeftShoulder], points[kRightShoulder]);
+
+  std::optional<double> waist_yaw;
+  std::optional<double> waist_roll;
+  std::optional<double> waist_pitch;
+  std::optional<Mat3> r_world_torso_true;
+  Mat3 delta_spine_to_torso = matIdentity();
+
+  if (have_orient && r_world_spine3 && torso_orient_consistent) {
+    // Exact intrinsic Z-X-Y yaw from the torso's left column (-r01, r11) avoids
+    // roll*pitch cross-coupling in atan2(fwd.y, fwd.x).
+    std::optional<double> spine3_yaw;
+    if (std::hypot(r_world_spine3->m[0][1], r_world_spine3->m[1][1]) >= 0.25) {
+      spine3_yaw =
+          std::atan2(-r_world_spine3->m[0][1], r_world_spine3->m[1][1]);
+    } else {
+      spine3_yaw = matHeadingYaw(*r_world_spine3);
     }
-    if (r_waist) {
-      set(jointIndex(JointIndex::WaistYaw),
-          std::atan2(-r_waist->m[0][1], r_waist->m[1][1]));
-      set(jointIndex(JointIndex::WaistRoll),
-          std::asin(std::clamp(r_waist->m[2][1], -1.0, 1.0)));
-      set(jointIndex(JointIndex::WaistPitch),
-          std::atan2(-r_waist->m[2][0], r_waist->m[2][2]));
-      waist_solved = true;
+    const auto pelvis_orient_yaw = matHeadingYaw(*r_world_pelvis);
+    if (spine3_yaw) {
+      const Mat3 r_spine_level = matMul(rotZ(-(*spine3_yaw)), *r_world_spine3);
+      waist_roll = std::asin(std::clamp(r_spine_level.m[2][1], -1.0, 1.0));
+      waist_pitch =
+          std::atan2(-r_spine_level.m[2][0], r_spine_level.m[2][2]);
+
+      if (kp_shoulder_yaw && kp_hip_yaw) {
+        waist_yaw = wrapAngle(*kp_shoulder_yaw - *kp_hip_yaw);
+      } else if (kp_shoulder_yaw && pelvis_orient_yaw) {
+        waist_yaw = wrapAngle(*kp_shoulder_yaw - *pelvis_orient_yaw);
+      } else if (pelvis_orient_yaw) {
+        const Mat3 r_waist =
+            matMul(rotZ(-(*pelvis_orient_yaw)), *r_world_spine3);
+        waist_yaw = std::atan2(-r_waist.m[0][1], r_waist.m[1][1]);
+      }
+
+      const double torso_yaw_world =
+          kp_shoulder_yaw ? *kp_shoulder_yaw : *spine3_yaw;
+      r_world_torso_true =
+          matMul(rotZ(torso_yaw_world),
+                 matMul(rotX(*waist_roll), rotY(*waist_pitch)));
+      delta_spine_to_torso =
+          matMul(matTranspose(*r_world_torso_true), *r_world_spine3);
     }
+  } else if (have_orient && has_spine_orient && !orientations->global_root) {
+    waist_yaw = std::atan2(-r_spine_anat.m[0][1], r_spine_anat.m[1][1]);
+    waist_roll = std::asin(std::clamp(r_spine_anat.m[2][1], -1.0, 1.0));
+    waist_pitch = std::atan2(-r_spine_anat.m[2][0], r_spine_anat.m[2][2]);
   }
 
-  if (!waist_solved && torso_frame) {
+  if (!waist_roll && torso_frame) {
     const Vec3 pelvis_up{0.0, 0.0, 1.0};
     std::optional<Vec3> pelvis_left;
     bool has_hip_yaw = false;
@@ -1266,19 +1359,35 @@ JointAngles estimateJointAngles(
         const double r21 = dot(pelvis_up, torso_frame->left);
         const double r22 = dot(pelvis_up, torso_frame->up);
         if (has_hip_yaw) {
-          set(jointIndex(JointIndex::WaistYaw), std::atan2(-r01, r11));
+          waist_yaw = std::atan2(-r01, r11);
         }
-        set(jointIndex(JointIndex::WaistRoll),
-            std::asin(std::clamp(r21, -1.0, 1.0)));
-        set(jointIndex(JointIndex::WaistPitch), std::atan2(-r20, r22));
+        waist_roll = std::asin(std::clamp(r21, -1.0, 1.0));
+        waist_pitch = std::atan2(-r20, r22);
       }
     }
   }
 
-  // 2. Arms (4 DoF each): ZED fitted SO(3) + bone direction IK, with automatic
-  // fallback to keypoint-only IK if orientations are absent or inconsistent.
+  if (!r_world_torso_true && torso_frame) {
+    r_world_torso_true =
+        matFromCols(torso_frame->forward, torso_frame->left, torso_frame->up);
+  }
+
+  if (waist_yaw) {
+    set(jointIndex(JointIndex::WaistYaw), *waist_yaw);
+  }
+  if (waist_roll) {
+    set(jointIndex(JointIndex::WaistRoll), *waist_roll);
+  }
+  if (waist_pitch) {
+    set(jointIndex(JointIndex::WaistPitch), *waist_pitch);
+  }
+
+  // 2. Arms (4 DoF shoulder/elbow) + Wrists (3 DoF roll/pitch/yaw):
+  // ZED fitted SO(3) + bone direction IK, with automatic fallback to keypoints
+  // if orientations are absent or disagree with world keypoints.
   auto estimate_arm = [&](int clavicle_idx, int shoulder_idx, int elbow_idx,
-                          int wrist_idx, bool is_left) {
+                          int wrist_idx, int index1_idx, int pinky1_idx,
+                          bool is_left) {
     const std::size_t base = jointIndex(
         is_left ? JointIndex::LeftShoulderPitch : JointIndex::RightShoulderPitch);
     std::array<double, 4> seed_buf{};
@@ -1290,26 +1399,39 @@ JointAngles estimateJointAngles(
     }
 
     const double side = is_left ? 1.0 : -1.0;
-    bool used_orient = false;
+    const Mat3 r_hand_rest =
+        matFromCols({0.0, side, 0.0}, {0.0, 0.0, side}, {1.0, 0.0, 0.0});
+    const auto r_world_hand_kp =
+        buildHandFrameFromKeypoints(points, wrist_idx, index1_idx, pinky1_idx);
+
+    std::array<double, 4> q_arm{};
+    bool arm_solved = false;
+    bool elbow_valid = false;
+    std::optional<Mat3> r_hand_in_torso;
+
     if (have_orient && orientations->local[shoulder_idx]) {
       const Mat3 r_clav =
           toAnatomical(orientations->local[clavicle_idx], b0, b0_t);
       const Mat3 r_sh =
           toAnatomical(orientations->local[shoulder_idx], b0, b0_t);
-      const Mat3 r_ua_human = matMul(r_clav, r_sh);
+      const Mat3 r_ua_in_spine = matMul(r_clav, r_sh);
+      // Express ZED's upper arm inside G1's true torso frame so waist yaw
+      // computed from shoulders never double-counts arm yaw.
+      const Mat3 r_ua_human = matMul(delta_spine_to_torso, r_ua_in_spine);
       const Vec3 rest_arm{0.0, side, 0.0};
       const Vec3 u_des = normalizeOr(matVec(r_ua_human, rest_arm),
                                      {0.0, 0.0, -1.0});
 
       // Cross-check fitted orientation against world keypoints when available.
       bool consistent = true;
-      if (r_world_torso && validPoint(points[shoulder_idx]) &&
+      if (r_world_spine3 && validPoint(points[shoulder_idx]) &&
           validPoint(points[elbow_idx])) {
         const Vec3 upper_kp = *points[elbow_idx] - *points[shoulder_idx];
         const double upper_len = norm(upper_kp);
         if (std::isfinite(upper_len) && upper_len >= kMinUpperArmM &&
             upper_len <= kMaxUpperArmM) {
-          const Vec3 u_world_orient = matVec(*r_world_torso, u_des);
+          const Vec3 u_world_orient =
+              matVec(*r_world_spine3, matVec(r_ua_in_spine, rest_arm));
           if (dot(u_world_orient, upper_kp * (1.0 / upper_len)) < 0.35) {
             consistent = false;
           }
@@ -1321,13 +1443,73 @@ JointAngles estimateJointAngles(
         const Mat3 r_ua_des = matMul(r_ua_human, rotX(side * 0.5 * kPi));
 
         std::optional<Vec3> f_des;
+        std::optional<Mat3> r_fa_human;
         if (orientations->local[elbow_idx]) {
           const Mat3 r_el =
               toAnatomical(orientations->local[elbow_idx], b0, b0_t);
-          const Mat3 r_fa_human = matMul(r_ua_human, r_el);
-          f_des = normalize(matVec(r_fa_human, rest_arm));
-        } else if (torso_frame && validPoint(points[elbow_idx]) &&
+          r_fa_human = matMul(r_ua_human, r_el);
+          f_des = normalize(matVec(*r_fa_human, rest_arm));
+        } else if (r_world_torso_true && validPoint(points[elbow_idx]) &&
                    validPoint(points[wrist_idx])) {
+          const Vec3 forearm = *points[wrist_idx] - *points[elbow_idx];
+          const double fore_len = norm(forearm);
+          if (std::isfinite(fore_len) && fore_len >= kMinForearmM &&
+              fore_len <= kMaxForearmM) {
+            f_des = matVec(matTranspose(*r_world_torso_true),
+                           forearm * (1.0 / fore_len));
+          }
+        }
+
+        q_arm = solveArmIK(is_left, u_des, f_des, &r_ua_des, arm_seed);
+        set(base + 0, q_arm[0]);
+        set(base + 1, q_arm[1]);
+        set(base + 2, q_arm[2]);
+        elbow_valid = f_des.has_value() || arm_seed != nullptr;
+        if (elbow_valid) {
+          set(base + 3, q_arm[3]);
+        }
+        arm_solved = true;
+
+        // Hand / wrist orientation in torso frame.
+        if (r_fa_human) {
+          const bool has_wr_quat = orientations->local[wrist_idx].has_value();
+          const bool wr_is_identity =
+              !has_wr_quat ||
+              std::abs(orientations->local[wrist_idx]->w) > 0.99999;
+          const Mat3 r_wr =
+              toAnatomical(orientations->local[wrist_idx], b0, b0_t);
+          const Mat3 r_hand_orient =
+              matMul(matMul(*r_fa_human, r_wr), r_hand_rest);
+
+          if (r_world_hand_kp && r_world_torso_true) {
+            const Mat3 r_hand_kp =
+                matMul(matTranspose(*r_world_torso_true), *r_world_hand_kp);
+            const double x_align =
+                dot(matCol(r_hand_orient, 0), matCol(r_hand_kp, 0));
+            const double z_align =
+                dot(matCol(r_hand_orient, 2), matCol(r_hand_kp, 2));
+            if (wr_is_identity || x_align < 0.35 || z_align < 0.35) {
+              r_hand_in_torso = r_hand_kp;
+            } else {
+              r_hand_in_torso = r_hand_orient;
+            }
+          } else if (has_wr_quat) {
+            r_hand_in_torso = r_hand_orient;
+          }
+        }
+      }
+    }
+
+    if (!arm_solved && torso_frame && validPoint(points[elbow_idx])) {
+      const Vec3 upper = *points[elbow_idx] - *points[shoulder_idx];
+      const double upper_len = norm(upper);
+      if (std::isfinite(upper_len) && upper_len >= kMinUpperArmM &&
+          upper_len <= kMaxUpperArmM) {
+        const Vec3 u_des =
+            toTorsoFrame(*torso_frame, upper * (1.0 / upper_len));
+
+        std::optional<Vec3> f_des;
+        if (validPoint(points[wrist_idx])) {
           const Vec3 forearm = *points[wrist_idx] - *points[elbow_idx];
           const double fore_len = norm(forearm);
           if (std::isfinite(fore_len) && fore_len >= kMinForearmM &&
@@ -1336,54 +1518,40 @@ JointAngles estimateJointAngles(
           }
         }
 
-        const auto q_arm =
-            solveArmIK(is_left, u_des, f_des, &r_ua_des, arm_seed);
+        q_arm = solveArmIK(is_left, u_des, f_des, nullptr, arm_seed);
         set(base + 0, q_arm[0]);
         set(base + 1, q_arm[1]);
-        set(base + 2, q_arm[2]);
-        if (f_des || arm_seed) {
+        elbow_valid = f_des.has_value() || arm_seed != nullptr;
+        if (elbow_valid) {
+          set(base + 2, q_arm[2]);
           set(base + 3, q_arm[3]);
         }
-        used_orient = true;
+        arm_solved = true;
       }
     }
 
-    if (used_orient || !torso_frame) {
-      return;
+    if (!r_hand_in_torso && r_world_hand_kp && r_world_torso_true) {
+      r_hand_in_torso =
+          matMul(matTranspose(*r_world_torso_true), *r_world_hand_kp);
     }
 
-    if (!validPoint(points[elbow_idx])) {
-      return;
-    }
-    const Vec3 upper = *points[elbow_idx] - *points[shoulder_idx];
-    const double upper_len = norm(upper);
-    if (!std::isfinite(upper_len) || upper_len < kMinUpperArmM ||
-        upper_len > kMaxUpperArmM) {
-      return;
-    }
-    const Vec3 u_des = toTorsoFrame(*torso_frame, upper * (1.0 / upper_len));
-
-    std::optional<Vec3> f_des;
-    if (validPoint(points[wrist_idx])) {
-      const Vec3 forearm = *points[wrist_idx] - *points[elbow_idx];
-      const double fore_len = norm(forearm);
-      if (std::isfinite(fore_len) && fore_len >= kMinForearmM &&
-          fore_len <= kMaxForearmM) {
-        f_des = toTorsoFrame(*torso_frame, forearm * (1.0 / fore_len));
-      }
-    }
-
-    const auto q_arm = solveArmIK(is_left, u_des, f_des, nullptr, arm_seed);
-    set(base + 0, q_arm[0]);
-    set(base + 1, q_arm[1]);
-    if (f_des || arm_seed) {
-      set(base + 2, q_arm[2]);
-      set(base + 3, q_arm[3]);
+    if (arm_solved && elbow_valid && r_hand_in_torso) {
+      const auto fk_solved =
+          g1ArmFK(is_left, q_arm[0], q_arm[1], q_arm[2], q_arm[3]);
+      const Mat3 r_wrist_g1 =
+          matMul(matTranspose(fk_solved.r_el), *r_hand_in_torso);
+      const double seed_roll = q_seed ? (*q_seed)[base + 4] : 0.0;
+      const auto q_wrist = extractWristAngles(r_wrist_g1, seed_roll);
+      set(base + 4, q_wrist[0]);
+      set(base + 5, q_wrist[1]);
+      set(base + 6, q_wrist[2]);
     }
   };
 
-  estimate_arm(kLeftClavicle, kLeftShoulder, kLeftElbow, kLeftWrist, true);
-  estimate_arm(kRightClavicle, kRightShoulder, kRightElbow, kRightWrist, false);
+  estimate_arm(kLeftClavicle, kLeftShoulder, kLeftElbow, kLeftWrist,
+               kLeftHandIndex1, kLeftHandPinky1, true);
+  estimate_arm(kRightClavicle, kRightShoulder, kRightElbow, kRightWrist,
+               kRightHandIndex1, kRightHandPinky1, false);
   return result;
 }
 
@@ -2114,31 +2282,35 @@ HumanMappingNode::HumanMappingNode(const rclcpp::NodeOptions &options)
 
   joint_names_ = declare_parameter<std::vector<std::string>>("joint_names",
                                                              kControlledJoints);
-  q_home_ = vectorToArray(declare_parameter<std::vector<double>>(
-                              "q_home", {0.0, 0.0, 0.0, 0.35, 0.18, 0.0, 0.87,
-                                         0.35, -0.18, 0.0, 0.87}),
-                          "q_home");
-  signs_ = vectorToArray(declare_parameter<std::vector<double>>(
-                             "signs", {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-                                       1.0, 1.0, 1.0}),
-                         "signs");
+  q_home_ = vectorToArray(
+      declare_parameter<std::vector<double>>(
+          "q_home", {0.0, 0.0, 0.0, 0.35, 0.18, 0.0, 0.87, 0.0, 0.0, 0.0,
+                     0.35, -0.18, 0.0, 0.87, 0.0, 0.0, 0.0}),
+      "q_home");
+  signs_ = vectorToArray(
+      declare_parameter<std::vector<double>>(
+          "signs", std::vector<double>(kNumJoints, 1.0)),
+      "signs");
   gains_ = vectorToArray(
       declare_parameter<std::vector<double>>(
-          "gains", {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0}),
+          "gains", std::vector<double>(kNumJoints, 1.0)),
       "gains");
   bias_ = vectorToArray(
       declare_parameter<std::vector<double>>(
-          "bias", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}),
+          "bias", std::vector<double>(kNumJoints, 0.0)),
       "bias");
   q_min_ = vectorToArray(
       declare_parameter<std::vector<double>>(
           "q_min", {-2.094, -0.416, -0.416, -2.471, -1.271, -2.094, -0.838,
-                    -2.471, -1.801, -2.094, -0.838}),
+                    -1.578, -1.292, -1.292, -2.471, -1.801, -2.094, -0.838,
+                    -1.578, -1.292, -1.292}),
       "q_min");
-  q_max_ = vectorToArray(declare_parameter<std::vector<double>>(
-                             "q_max", {2.094, 0.416, 0.416, 2.136, 1.801, 2.094,
-                                       1.676, 2.136, 1.271, 2.094, 1.676}),
-                         "q_max");
+  q_max_ = vectorToArray(
+      declare_parameter<std::vector<double>>(
+          "q_max", {2.094, 0.416, 0.416, 2.136, 1.801, 2.094, 1.676,
+                    1.578, 1.292, 1.292, 2.136, 1.271, 2.094, 1.676,
+                    1.578, 1.292, 1.292}),
+      "q_max");
 
   human_radius_scale_ = declare_parameter<double>("human_radius_scale", 1.5);
   torso_radius_ = declare_parameter<double>("torso_radius", 0.10);

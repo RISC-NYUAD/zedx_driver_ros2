@@ -33,7 +33,7 @@ using PoseStamped = geometry_msgs::msg::PoseStamped;
 using Object = zed_msgs::msg::Object;
 using ObjectsStamped = zed_msgs::msg::ObjectsStamped;
 
-inline constexpr std::size_t kNumJoints = 11;
+inline constexpr std::size_t kNumJoints = 17;
 inline constexpr std::size_t kNumBody38Points = 38;
 inline constexpr double kPi = 3.14159265358979323846;
 
@@ -56,6 +56,14 @@ inline constexpr int kLeftKnee = 20;
 inline constexpr int kRightKnee = 21;
 inline constexpr int kLeftAnkle = 22;
 inline constexpr int kRightAnkle = 23;
+inline constexpr int kLeftHandThumb4 = 30;
+inline constexpr int kRightHandThumb4 = 31;
+inline constexpr int kLeftHandIndex1 = 32;
+inline constexpr int kRightHandIndex1 = 33;
+inline constexpr int kLeftHandMiddle4 = 34;
+inline constexpr int kRightHandMiddle4 = 35;
+inline constexpr int kLeftHandPinky1 = 36;
+inline constexpr int kRightHandPinky1 = 37;
 
 enum class JointIndex : std::size_t {
   WaistYaw = 0,
@@ -65,10 +73,16 @@ enum class JointIndex : std::size_t {
   LeftShoulderRoll,
   LeftShoulderYaw,
   LeftElbow,
+  LeftWristRoll,
+  LeftWristPitch,
+  LeftWristYaw,
   RightShoulderPitch,
   RightShoulderRoll,
   RightShoulderYaw,
   RightElbow,
+  RightWristRoll,
+  RightWristPitch,
+  RightWristYaw,
 };
 
 inline constexpr std::size_t jointIndex(JointIndex index) {
@@ -360,10 +374,16 @@ private:
       std::pair<double, double>{-1.271, 1.801},
       std::pair<double, double>{-2.094, 2.094},
       std::pair<double, double>{-0.838, 1.676},
+      std::pair<double, double>{-1.578, 1.578},
+      std::pair<double, double>{-1.292, 1.292},
+      std::pair<double, double>{-1.292, 1.292},
       std::pair<double, double>{-2.471, 2.136},
       std::pair<double, double>{-1.801, 1.271},
       std::pair<double, double>{-2.094, 2.094},
-      std::pair<double, double>{-0.838, 1.676}};
+      std::pair<double, double>{-0.838, 1.676},
+      std::pair<double, double>{-1.578, 1.578},
+      std::pair<double, double>{-1.292, 1.292},
+      std::pair<double, double>{-1.292, 1.292}};
 };
 
 struct CapsuleData {
