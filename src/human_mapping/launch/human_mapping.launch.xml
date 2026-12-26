@@ -1,5 +1,6 @@
 <launch>
   <arg name="input_skeleton_topic" default="/zed_fusion/body_trk/skeletons"/>
+  <arg name="input_poses_topic" default="/zed_fusion/body_trk/skeleton_poses"/>
   <arg name="publish_rate_hz" default="60.0"/>
   <arg name="joint_command_topic" default="/human/upper_body_targets"/>
   <arg name="pose_topic" default="/human/pose"/>
@@ -22,6 +23,7 @@
   <node pkg="human_mapping" exec="human_mapping_node" name="human_mapping_node" output="screen">
     <param from="$(var config)"/>
     <param name="input_skeleton_topic" value="$(var input_skeleton_topic)"/>
+    <param name="input_poses_topic" value="$(var input_poses_topic)"/>
     <param name="publish_rate_hz" value="$(var publish_rate_hz)"/>
     <param name="joint_command_topic" value="$(var joint_command_topic)"/>
     <param name="pose_topic" value="$(var pose_topic)"/>

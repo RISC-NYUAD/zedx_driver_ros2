@@ -26,10 +26,11 @@
     body_prediction_timeout_sec: 1.0
     publish_frame_id: fusion_world
     output_topic: body_trk/skeletons
+    output_poses_topic: body_trk/skeleton_poses
     fusion_reference_frame: WORLD
     fusion_publish_rate_hz: 30.0
     fusion_diagnostics_rate_hz: 1.0
-    fusion_skeleton_smoothing: 0.1
+    fusion_skeleton_smoothing: 0.35
     fusion_minimum_allowed_cameras: 1
     fusion_minimum_allowed_keypoints: 7
     sender_tracking_enabled: true

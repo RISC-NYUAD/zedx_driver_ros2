@@ -15,6 +15,7 @@
 #include <builtin_interfaces/msg/time.hpp>
 #include <g1_cbf_msg/msg/capsule.hpp>
 #include <g1_cbf_msg/msg/capsule_array.hpp>
+#include <geometry_msgs/msg/pose_array.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -27,6 +28,7 @@ using Time = builtin_interfaces::msg::Time;
 using Capsule = g1_cbf_msg::msg::Capsule;
 using CapsuleArray = g1_cbf_msg::msg::CapsuleArray;
 using JointState = sensor_msgs::msg::JointState;
+using PoseArray = geometry_msgs::msg::PoseArray;
 using PoseStamped = geometry_msgs::msg::PoseStamped;
 using Object = zed_msgs::msg::Object;
 using ObjectsStamped = zed_msgs::msg::ObjectsStamped;
@@ -75,6 +77,24 @@ inline constexpr std::size_t jointIndex(JointIndex index) {
 
 using BodyPoints = std::array<std::optional<Vec3>, kNumBody38Points>;
 
+struct Quat {
+  double x = 0.0;
+  double y = 0.0;
+  double z = 0.0;
+  double w = 1.0;
+};
+
+// ZED body-fitted skeleton orientations (global pelvis root + parent-relative
+// joint quaternions and rest-frame local translations) in canonical BODY_38
+// indices. Empty when using BODY_18 or when body fitting is off.
+struct BodyOrientations {
+  std::optional<Quat> global_root;
+  std::array<std::optional<Quat>, kNumBody38Points> local{};
+  std::array<std::optional<Vec3>, kNumBody38Points> local_pos{};
+
+  bool hasAny() const;
+};
+
 enum class SkeletonBodyFormat {
   Body18,
   Body34,
@@ -91,6 +111,27 @@ bool bodyFormatSupportsCapsules(int body_format);
 bool bodyFormatSupportsJointAngles(int body_format);
 
 BodyPoints canonicalBodyPoints(const Object &obj);
+
+BodyOrientations canonicalBodyOrientations(const PoseArray &poses_msg,
+                                           std::size_t body_index,
+                                           std::size_t body_count,
+                                           int body_format);
+
+// Geodesic SLERP low-pass filter on fitted ZED joint orientations.
+class OrientationFilter {
+public:
+  explicit OrientationFilter(double time_constant_sec = 0.035);
+
+  BodyOrientations update(const BodyOrientations &raw, int64_t observation_ns);
+
+  void reset();
+
+private:
+  double time_constant_sec_;
+  std::optional<int64_t> last_update_ns_;
+  std::optional<Quat> root_;
+  std::array<std::optional<Quat>, kNumBody38Points> local_{};
+};
 
 enum class BodyTrackingQuality {
   Measured,
@@ -146,11 +187,22 @@ std::pair<Vec3, Vec3> g1ArmUnitVectors(bool is_left, double shoulder_pitch,
                                        double shoulder_roll,
                                        double shoulder_yaw, double elbow);
 
-// Direct G1 upper-body retargeting (exact Z-X-Y waist + 4-DoF projected-LM arm IK).
-// When q_seed is provided, warm-starts arm IK for smooth temporal continuity.
+// Direct G1 upper-body retargeting:
+// - When ZED fitted orientations are available (BODY_38 / BODY_34), uses the
+//   fitted spine chain for the waist and full SO(3) + bone-direction LM IK for
+//   each 4-DoF arm (singularity-free even on straight arms).
+// - Automatically falls back to keypoint-only IK for BODY_18 / simulated
+//   skeletons or if orientations disagree with world keypoints.
 JointAngles estimateJointAngles(
     const BodyPoints &points,
-    const std::array<double, kNumJoints> *q_seed = nullptr);
+    const std::array<double, kNumJoints> *q_seed = nullptr,
+    const BodyOrientations *orientations = nullptr);
+
+// Yaw of the pelvis in the frame's horizontal plane from ZED's fitted
+// global_root_orientation (using local_pos / keypoints to verify rest basis).
+std::optional<double> estimateHeadingYawFromOrientations(
+    const BodyOrientations &orientations,
+    const BodyPoints *world_points = nullptr);
 
 // Yaw of the direction the body faces about the frame's +z axis, from the hip
 // line, or from the shoulder line when a hip is missing. Empty when neither
@@ -363,6 +415,38 @@ struct HumanPose {
   double yaw = 0.0;
 };
 
+// Critically-damped (zeta = 1.0) 2nd-order joint trajectory tracker run at the
+// publish rate (60 Hz) so 30 Hz ZED updates and home-pose transitions become
+// C1-continuous positions and velocities with bounded velocity & acceleration.
+class TrajectorySmoother {
+public:
+  TrajectorySmoother(double natural_freq_rad_s, double max_velocity_rad_s,
+                     double max_acceleration_rad_s2,
+                     const std::array<double, kNumJoints> &q_init,
+                     const std::array<double, kNumJoints> &q_min,
+                     const std::array<double, kNumJoints> &q_max);
+
+  void step(const std::array<double, kNumJoints> &target, double dt_sec);
+
+  void snap(const std::array<double, kNumJoints> &q);
+
+  bool settledAt(const std::array<double, kNumJoints> &target,
+                 double pos_tol = 5e-4, double vel_tol = 5e-3) const;
+
+  const std::array<double, kNumJoints> &positions() const { return q_; }
+
+  const std::array<double, kNumJoints> &velocities() const { return qd_; }
+
+private:
+  double omega_n_;
+  double max_vel_;
+  double max_accel_;
+  std::array<double, kNumJoints> q_{};
+  std::array<double, kNumJoints> qd_{};
+  std::array<double, kNumJoints> q_min_{};
+  std::array<double, kNumJoints> q_max_{};
+};
+
 // Joint targets and pose of the selected body.
 struct MappingResult {
   Time stamp;
@@ -415,6 +499,8 @@ public:
 private:
   void skeletonCallback(const ObjectsStamped::SharedPtr msg);
 
+  void posesCallback(const PoseArray::SharedPtr msg);
+
   // The bodies of a message that can be tracked at all.
   std::vector<const Object *> eligibleBodies(const ObjectsStamped &msg);
 
@@ -424,9 +510,15 @@ private:
   // Joint targets and pose of the selected body. Returns its capsules, or
   // none when this message gives nothing usable for it.
   std::vector<CapsuleData> updateSelectedBody(const Object &obj,
+                                              std::size_t object_index,
                                               const ObjectsStamped &msg,
                                               int64_t observation_ns,
                                               int64_t now_ns);
+
+  BodyOrientations lookupSelectedOrientations(const ObjectsStamped &msg,
+                                              std::size_t object_index,
+                                              int body_format,
+                                              int64_t now_ns) const;
 
   // Appends the capsules of every other body, those held for a body that is
   // missing from this message included.
@@ -456,6 +548,7 @@ private:
   void resetBodyFilters();
 
   std::optional<HumanPose> estimatePose(const BodyPoints &points,
+                                        const BodyOrientations *orientations,
                                         int64_t observation_ns);
 
   void restartAnglesFromHome();
@@ -472,10 +565,12 @@ private:
                int64_t now_ns) const;
 
   void publishJointCommand(const Time &stamp,
-                           const std::array<double, kNumJoints> &q_des);
+                           const std::array<double, kNumJoints> &q_des,
+                           const std::array<double, kNumJoints> &qd_des);
 
   void publishJointCommand(const rclcpp::Time &stamp,
-                           const std::array<double, kNumJoints> &q_des);
+                           const std::array<double, kNumJoints> &q_des,
+                           const std::array<double, kNumJoints> &qd_des);
 
   void publishColliders(const Time &stamp, const std::string &frame_id,
                         const std::vector<CapsuleData> &capsules);
@@ -489,6 +584,8 @@ private:
   Time toMsg(const rclcpp::Time &stamp) const;
 
   std::string input_skeleton_topic_;
+
+  std::string input_poses_topic_;
 
   std::string joint_command_topic_;
 
@@ -571,6 +668,18 @@ private:
 
   std::unique_ptr<AngleFilter> angle_filter_;
 
+  std::unique_ptr<OrientationFilter> orientation_filter_;
+
+  std::unique_ptr<TrajectorySmoother> trajectory_smoother_;
+
+  std::optional<int64_t> last_timer_ns_;
+
+  std::optional<PoseArray> latest_poses_;
+
+  std::optional<int64_t> latest_poses_recv_ns_;
+
+  double orientation_match_timeout_sec_ = 0.2;
+
   std::unique_ptr<StickyBodySelector> body_selector_;
 
   HeadingEstimator heading_estimator_;
@@ -594,6 +703,8 @@ private:
   rclcpp::Publisher<PoseStamped>::SharedPtr pose_pub_;
 
   rclcpp::Subscription<ObjectsStamped>::SharedPtr skeleton_sub_;
+
+  rclcpp::Subscription<PoseArray>::SharedPtr poses_sub_;
 
   rclcpp::TimerBase::SharedPtr timer_;
 };

@@ -261,6 +261,107 @@ void copySkeleton3d(RosSkeleton &dest, const SlKeypoints &src) {
   }
 }
 
+std::size_t orientationJointCount(int8_t ros_body_format) {
+  switch (ros_body_format) {
+  case 1:
+    return 34;
+  case 2:
+    return 38;
+  default:
+    return 0;
+  }
+}
+
+bool copyNormalizedQuaternion(const sl::float4 &src,
+                              geometry_msgs::msg::Quaternion &dst) {
+  const double x = static_cast<double>(src.x);
+  const double y = static_cast<double>(src.y);
+  const double z = static_cast<double>(src.z);
+  const double w = static_cast<double>(src.w);
+  const double n = std::sqrt(x * x + y * y + z * z + w * w);
+  if (!std::isfinite(n) || n < 0.5) {
+    dst.x = 0.0;
+    dst.y = 0.0;
+    dst.z = 0.0;
+    dst.w = 0.0;
+    return false;
+  }
+  dst.x = x / n;
+  dst.y = y / n;
+  dst.z = z / n;
+  dst.w = w / n;
+  return true;
+}
+
+std::vector<geometry_msgs::msg::Pose>
+extractBodyJointPoses(const sl::Bodies &bodies, const sl::BodyData &body) {
+  const std::size_t count = orientationJointCount(rosBodyFormat(bodies));
+  if (count == 0 || body.local_orientation_per_joint.size() < count) {
+    return {};
+  }
+
+  std::vector<geometry_msgs::msg::Pose> poses(count);
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (auto &pose : poses) {
+    pose.position.x = nan;
+    pose.position.y = nan;
+    pose.position.z = nan;
+    pose.orientation.x = 0.0;
+    pose.orientation.y = 0.0;
+    pose.orientation.z = 0.0;
+    pose.orientation.w = 0.0;
+  }
+
+  // Root (index 0): global pelvis position + global_root_orientation, matching
+  // Stereolabs' FBX/avatar skeleton export convention.
+  if (!body.keypoint.empty()) {
+    const auto &kp0 = body.keypoint[0];
+    if (std::isfinite(kp0[0]) && std::isfinite(kp0[1]) &&
+        std::isfinite(kp0[2])) {
+      poses[0].position.x = static_cast<double>(kp0[0]);
+      poses[0].position.y = static_cast<double>(kp0[1]);
+      poses[0].position.z = static_cast<double>(kp0[2]);
+    }
+  }
+  const bool root_valid =
+      copyNormalizedQuaternion(body.global_root_orientation,
+                               poses[0].orientation);
+
+  bool any_local_valid = false;
+  for (std::size_t j = 1; j < count; ++j) {
+    if (j < body.local_position_per_joint.size()) {
+      const auto &lp = body.local_position_per_joint[j];
+      if (std::isfinite(lp[0]) && std::isfinite(lp[1]) &&
+          std::isfinite(lp[2])) {
+        poses[j].position.x = static_cast<double>(lp[0]);
+        poses[j].position.y = static_cast<double>(lp[1]);
+        poses[j].position.z = static_cast<double>(lp[2]);
+      }
+    }
+    if (copyNormalizedQuaternion(body.local_orientation_per_joint[j],
+                                 poses[j].orientation)) {
+      any_local_valid = true;
+    }
+  }
+  if (!root_valid && !any_local_valid) {
+    return {};
+  }
+  return poses;
+}
+
+void updateRootPosePosition(std::vector<geometry_msgs::msg::Pose> &poses,
+                            const zed_msgs::msg::Object &object) {
+  if (poses.empty() || object.skeleton_3d.keypoints.empty()) {
+    return;
+  }
+  const auto &kp0 = object.skeleton_3d.keypoints[0].kp;
+  if (std::isfinite(kp0[0]) && std::isfinite(kp0[1]) && std::isfinite(kp0[2])) {
+    poses[0].position.x = static_cast<double>(kp0[0]);
+    poses[0].position.y = static_cast<double>(kp0[1]);
+    poses[0].position.z = static_cast<double>(kp0[2]);
+  }
+}
+
 } // namespace
 
 ZedBodyFusionNode::ZedBodyFusionNode(const rclcpp::NodeOptions &options,
@@ -282,6 +383,10 @@ ZedBodyFusionNode::ZedBodyFusionNode(const rclcpp::NodeOptions &options,
 
   pub_bodies_ = create_publisher<zed_msgs::msg::ObjectsStamped>(
       output_topic_, rclcpp::SensorDataQoS());
+  if (!output_poses_topic_.empty()) {
+    pub_body_poses_ = create_publisher<geometry_msgs::msg::PoseArray>(
+        output_poses_topic_, rclcpp::SensorDataQoS());
+  }
   if (fusion_diagnostics_rate_hz_ > 0.0) {
     diagnostics_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
         "/zed_fusion/diagnostics", rclcpp::QoS(10));
@@ -345,6 +450,8 @@ void ZedBodyFusionNode::loadParameters() {
       declare_parameter<std::string>("fusion_config_path", "");
   output_topic_ =
       declare_parameter<std::string>("output_topic", "body_trk/skeletons");
+  output_poses_topic_ = declare_parameter<std::string>(
+      "output_poses_topic", "body_trk/skeleton_poses");
   publish_frame_id_ =
       declare_parameter<std::string>("publish_frame_id", "fusion_world");
   stream_address_ = declare_parameter<std::string>("stream_address", "");
@@ -1554,9 +1661,14 @@ void ZedBodyFusionNode::processFusion() {
     return;
   }
   per_camera_bodies_retrieved_this_cycle_ = false;
-  auto message = toRosMessage(bodies);
+  geometry_msgs::msg::PoseArray poses_msg;
+  auto message =
+      toRosMessage(bodies, pub_body_poses_ ? &poses_msg : nullptr);
   recordFusedMessage(!message.objects.empty());
   pub_bodies_->publish(std::move(message));
+  if (pub_body_poses_) {
+    pub_body_poses_->publish(std::move(poses_msg));
+  }
   if (publish_per_camera_skeletons_ &&
       !per_camera_bodies_retrieved_this_cycle_) {
     publishPerCameraBodies();
@@ -2011,17 +2123,23 @@ void ZedBodyFusionNode::copyBodyToRosObject(const sl::Bodies &bodies,
 }
 
 zed_msgs::msg::ObjectsStamped
-ZedBodyFusionNode::toRosMessage(const sl::Bodies &bodies) {
+ZedBodyFusionNode::toRosMessage(const sl::Bodies &bodies,
+                                geometry_msgs::msg::PoseArray *poses_out) {
   return toRosMessage(bodies, publish_frame_id_, single_body_enabled_,
-                      fusion_tracking_enabled_);
+                      fusion_tracking_enabled_, poses_out);
 }
 
 zed_msgs::msg::ObjectsStamped ZedBodyFusionNode::toRosMessage(
     const sl::Bodies &bodies, const std::string &frame_id,
-    bool apply_single_body_filter, bool tracking_available) {
+    bool apply_single_body_filter, bool tracking_available,
+    geometry_msgs::msg::PoseArray *poses_out) {
   zed_msgs::msg::ObjectsStamped msg;
   msg.header.stamp = now();
   msg.header.frame_id = frame_id;
+  if (poses_out != nullptr) {
+    poses_out->header = msg.header;
+    poses_out->poses.clear();
+  }
 
   if (apply_single_body_filter) {
     const auto steady_now = SingleBodyContinuity::Clock::now();
@@ -2035,20 +2153,27 @@ zed_msgs::msg::ObjectsStamped ZedBodyFusionNode::toRosMessage(
         single_body_continuity_->reset();
         last_single_body_position_.reset();
         last_single_body_position_at_.reset();
+        last_single_body_poses_.reset();
       }
     }
 
     std::optional<zed_msgs::msg::Object> observation;
+    std::vector<geometry_msgs::msg::Pose> observation_poses;
     const int selected_index = selectedBodyIndex(bodies.body_list);
     if (selected_index >= 0) {
+      const auto &selected_body =
+          bodies.body_list[static_cast<size_t>(selected_index)];
       observation.emplace();
-      copyBodyToRosObject(bodies,
-                          bodies.body_list[static_cast<size_t>(selected_index)],
-                          *observation, tracking_available);
+      copyBodyToRosObject(bodies, selected_body, *observation,
+                          tracking_available);
+      if (poses_out != nullptr) {
+        observation_poses = extractBodyJointPoses(bodies, selected_body);
+      }
     }
 
     if (observation && !hasFiniteBodyPosition(*observation)) {
       observation.reset();
+      observation_poses.clear();
     }
 
     bool fused_observation_is_suspicious = false;
@@ -2071,6 +2196,7 @@ zed_msgs::msg::ObjectsStamped ZedBodyFusionNode::toRosMessage(
       if (!observation) {
         observation = fallback;
         using_camera_fallback = fallback.has_value();
+        observation_poses.clear();
       } else if (fused_observation_is_suspicious) {
         if (fallback && bodyPositionDistance(*observation, *fallback) <=
                             camera_body_fallback_consensus_distance_m_) {
@@ -2079,6 +2205,7 @@ zed_msgs::msg::ObjectsStamped ZedBodyFusionNode::toRosMessage(
         } else {
           observation = fallback;
           using_camera_fallback = fallback.has_value();
+          observation_poses.clear();
         }
       }
     }
@@ -2094,9 +2221,27 @@ zed_msgs::msg::ObjectsStamped ZedBodyFusionNode::toRosMessage(
             accepted.position[0], accepted.position[1], accepted.position[2]};
         last_single_body_position_at_ = steady_now;
       }
+      if (poses_out != nullptr) {
+        if (!using_camera_fallback && !observation_poses.empty()) {
+          updateRootPosePosition(observation_poses, accepted);
+          last_single_body_poses_ = observation_poses;
+          poses_out->poses = std::move(observation_poses);
+        } else if (using_camera_fallback && last_single_body_poses_) {
+          auto held_poses = *last_single_body_poses_;
+          updateRootPosePosition(held_poses, accepted);
+          poses_out->poses = std::move(held_poses);
+        } else if (!using_camera_fallback) {
+          last_single_body_poses_.reset();
+        }
+      }
       msg.objects.push_back(std::move(accepted));
     } else if (const auto bridged =
                    single_body_continuity_->bridge(steady_now)) {
+      if (poses_out != nullptr && last_single_body_poses_) {
+        auto held_poses = *last_single_body_poses_;
+        updateRootPosePosition(held_poses, *bridged);
+        poses_out->poses = std::move(held_poses);
+      }
       msg.objects.push_back(*bridged);
       if (hasFiniteBodyPosition(*bridged)) {
         last_single_body_position_ = std::array<double, 3>{
@@ -2107,16 +2252,36 @@ zed_msgs::msg::ObjectsStamped ZedBodyFusionNode::toRosMessage(
       single_body_continuity_->reset();
       last_single_body_position_.reset();
       last_single_body_position_at_.reset();
+      last_single_body_poses_.reset();
     }
     return msg;
   }
 
+  const std::size_t stride = orientationJointCount(rosBodyFormat(bodies));
   for (const auto &body : bodies.body_list) {
     if (!bodyPassesRosFilter(body)) {
       continue;
     }
     auto &object = msg.objects.emplace_back();
     copyBodyToRosObject(bodies, body, object, tracking_available);
+    if (poses_out != nullptr && stride > 0) {
+      auto extracted = extractBodyJointPoses(bodies, body);
+      if (extracted.size() == stride) {
+        poses_out->poses.insert(poses_out->poses.end(), extracted.begin(),
+                                extracted.end());
+      } else {
+        geometry_msgs::msg::Pose invalid_pose;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        invalid_pose.position.x = nan;
+        invalid_pose.position.y = nan;
+        invalid_pose.position.z = nan;
+        invalid_pose.orientation.x = 0.0;
+        invalid_pose.orientation.y = 0.0;
+        invalid_pose.orientation.z = 0.0;
+        invalid_pose.orientation.w = 0.0;
+        poses_out->poses.insert(poses_out->poses.end(), stride, invalid_pose);
+      }
+    }
   }
 
   return msg;

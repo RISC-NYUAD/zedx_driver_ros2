@@ -22,6 +22,7 @@
 
 #include <builtin_interfaces/msg/time.hpp>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
+#include <geometry_msgs/msg/pose_array.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <opencv2/core.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -197,12 +198,14 @@ private:
                            zed_msgs::msg::Object &object,
                            bool tracking_available);
 
-  zed_msgs::msg::ObjectsStamped toRosMessage(const sl::Bodies &bodies);
+  zed_msgs::msg::ObjectsStamped
+  toRosMessage(const sl::Bodies &bodies,
+               geometry_msgs::msg::PoseArray *poses_out = nullptr);
 
-  zed_msgs::msg::ObjectsStamped toRosMessage(const sl::Bodies &bodies,
-                                             const std::string &frame_id,
-                                             bool apply_single_body_filter,
-                                             bool tracking_available);
+  zed_msgs::msg::ObjectsStamped
+  toRosMessage(const sl::Bodies &bodies, const std::string &frame_id,
+               bool apply_single_body_filter, bool tracking_available,
+               geometry_msgs::msg::PoseArray *poses_out = nullptr);
 
   std::optional<zed_msgs::msg::Object> retrieveCameraBodyFallback();
 
@@ -221,6 +224,8 @@ private:
   std::string fusion_config_path_;
 
   std::string output_topic_;
+
+  std::string output_poses_topic_;
 
   std::string publish_frame_id_;
 
@@ -302,6 +307,8 @@ private:
 
   std::optional<SingleBodyContinuity::TimePoint> last_single_body_position_at_;
 
+  std::optional<std::vector<geometry_msgs::msg::Pose>> last_single_body_poses_;
+
   bool publish_overlay_images_ = true;
 
   bool publish_per_camera_skeletons_ = false;
@@ -327,6 +334,8 @@ private:
   sl::Fusion fusion_;
 
   rclcpp::Publisher<zed_msgs::msg::ObjectsStamped>::SharedPtr pub_bodies_;
+
+  rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr pub_body_poses_;
 
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr
       diagnostics_pub_;

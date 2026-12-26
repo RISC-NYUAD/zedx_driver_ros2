@@ -1120,29 +1120,35 @@ TEST(PointFilterResetPolicy, ResetsOnIdentityChangeOrObservationGap) {
       shouldResetPointFilters(body_id, previous_time, 7, 9 * kSecond, 0.5));
 }
 
-TEST(AngleFilter, CircularJointsCrossPiAndInvalidValuesHold) {
+TEST(AngleFilter, JointsClampInsideStopsWithoutWrappingAndInvalidValuesHold) {
   AngleFilter filter(1.6, 0.45, 1.0e9);
   JointAngles first;
   for (const std::size_t index :
        {kWaistYaw, kLeftShoulderYaw, kRightShoulderYaw}) {
-    first.values[index] = radians(179.0);
+    first.values[index] = 3.0; // Past +-2.094 stop.
     first.valid[index] = true;
   }
   const JointAngles first_output = filter.update(first, 0.1);
+  for (const std::size_t index :
+       {kWaistYaw, kLeftShoulderYaw, kRightShoulderYaw}) {
+    ASSERT_TRUE(first_output.valid[index]);
+    EXPECT_NEAR(first_output.values[index], 2.094, 1e-9);
+  }
 
+  // Moving to the opposite stop stays finite and clamped without wrapping
+  // across +-pi.
   JointAngles second;
   for (const std::size_t index :
        {kWaistYaw, kLeftShoulderYaw, kRightShoulderYaw}) {
-    second.values[index] = radians(-179.0);
+    second.values[index] = -3.0;
     second.valid[index] = true;
   }
   const JointAngles second_output = filter.update(second, 0.1);
   for (const std::size_t index :
        {kWaistYaw, kLeftShoulderYaw, kRightShoulderYaw}) {
-    ASSERT_TRUE(first_output.valid[index]);
     ASSERT_TRUE(second_output.valid[index]);
-    // Shortest path across +-pi stays within 2 deg of +-pi, never near 0.
-    EXPECT_GT(std::abs(second_output.values[index]), radians(178.0));
+    EXPECT_GE(second_output.values[index], -2.094 - 1e-9);
+    EXPECT_LE(second_output.values[index], 2.094 + 1e-9);
   }
 
   JointAngles missing;
@@ -1150,7 +1156,7 @@ TEST(AngleFilter, CircularJointsCrossPiAndInvalidValuesHold) {
   for (const std::size_t index :
        {kWaistYaw, kLeftShoulderYaw, kRightShoulderYaw}) {
     EXPECT_FALSE(held.valid[index]);
-    expectNear(held.values[index], second_output.values[index]);
+    EXPECT_NEAR(held.values[index], second_output.values[index], 1e-9);
   }
 }
 
@@ -1247,7 +1253,13 @@ TEST_F(HumanMappingNodeDefaultsTest, MatchesG1MimicContract) {
   EXPECT_EQ(node->get_parameter("signs").as_double_array(), expected_signs);
   EXPECT_EQ(node->get_parameter("gains").as_double_array(), expected_gains);
   EXPECT_EQ(node->get_parameter("bias").as_double_array(), expected_bias);
-  EXPECT_DOUBLE_EQ(node->get_parameter("publish_rate_hz").as_double(), 30.0);
+  EXPECT_EQ(node->get_parameter("input_poses_topic").as_string(),
+            "/zed_fusion/body_trk/skeleton_poses");
+  EXPECT_DOUBLE_EQ(node->get_parameter("publish_rate_hz").as_double(), 60.0);
+  EXPECT_DOUBLE_EQ(node->get_parameter("stale_timeout_sec").as_double(), 1.0);
+  EXPECT_DOUBLE_EQ(node->get_parameter("min_confidence").as_double(), 30.0);
+  EXPECT_DOUBLE_EQ(
+      node->get_parameter("orientation_time_constant_sec").as_double(), 0.035);
   EXPECT_DOUBLE_EQ(
       node->get_parameter("root_position_time_constant_sec").as_double(), 0.08);
   EXPECT_DOUBLE_EQ(
@@ -1255,10 +1267,17 @@ TEST_F(HumanMappingNodeDefaultsTest, MatchesG1MimicContract) {
   EXPECT_DOUBLE_EQ(
       node->get_parameter("relative_position_time_constant_sec").as_double(),
       0.045);
-  EXPECT_DOUBLE_EQ(node->get_parameter("angle_min_cutoff_hz").as_double(), 1.6);
-  EXPECT_DOUBLE_EQ(node->get_parameter("angle_beta").as_double(), 0.45);
+  EXPECT_DOUBLE_EQ(node->get_parameter("angle_min_cutoff_hz").as_double(), 1.8);
+  EXPECT_DOUBLE_EQ(node->get_parameter("angle_beta").as_double(), 0.25);
   EXPECT_DOUBLE_EQ(node->get_parameter("angle_max_rate_deg").as_double(),
-                   220.0);
+                   260.0);
+  EXPECT_DOUBLE_EQ(
+      node->get_parameter("trajectory_natural_freq_rad_s").as_double(), 14.0);
+  EXPECT_DOUBLE_EQ(
+      node->get_parameter("trajectory_max_velocity_rad_s").as_double(), 3.0);
+  EXPECT_DOUBLE_EQ(
+      node->get_parameter("trajectory_max_acceleration_rad_s2").as_double(),
+      18.0);
   EXPECT_DOUBLE_EQ(node->get_parameter("root_max_speed_mps").as_double(), 3.0);
   EXPECT_DOUBLE_EQ(node->get_parameter("relative_max_speed_mps").as_double(),
                    6.0);
@@ -1292,6 +1311,8 @@ protected:
     qos.durability_volatile();
     skeleton_pub_ = helper_->create_publisher<ObjectsStamped>(
         "/human_mapping_test/skeletons", qos);
+    poses_pub_ = helper_->create_publisher<PoseArray>(
+        "/human_mapping_test/skeleton_poses", qos);
     pose_sub_ = helper_->create_subscription<PoseStamped>(
         "/human_mapping_test/pose", qos,
         [this](const PoseStamped::SharedPtr msg) { poses_.push_back(*msg); });
@@ -1318,6 +1339,7 @@ protected:
     }
     std::vector<rclcpp::Parameter> overrides = {
         {"input_skeleton_topic", "/human_mapping_test/skeletons"},
+        {"input_poses_topic", "/human_mapping_test/skeleton_poses"},
         {"joint_command_topic", "/human_mapping_test/upper_body_targets"},
         {"collider_topic", "/human_mapping_test/body_colliders"},
         {"pose_topic", "/human_mapping_test/pose"},
@@ -1456,6 +1478,7 @@ protected:
   std::shared_ptr<HumanMappingNode> node_;
   rclcpp::Node::SharedPtr helper_;
   rclcpp::Publisher<ObjectsStamped>::SharedPtr skeleton_pub_;
+  rclcpp::Publisher<PoseArray>::SharedPtr poses_pub_;
   rclcpp::Subscription<PoseStamped>::SharedPtr pose_sub_;
   rclcpp::Subscription<JointState>::SharedPtr joint_sub_;
   rclcpp::Subscription<CapsuleArray>::SharedPtr collider_sub_;
@@ -1525,9 +1548,12 @@ TEST_F(HumanMappingNodeOutputTest, PosePublishedOnlyWithFreshMeasuredHeading) {
   EXPECT_EQ(joint.header.stamp.nanosec, 250'000'000U);
   EXPECT_NEAR(joint_position(joint), 0.8, 1e-2);
 
-  // Once the skeletons stop, the joint topic falls back to q_home and the
-  // pose topic goes quiet.
-  spin(milliseconds(600), nullptr);
+  // Once the skeletons stop, the joint topic glides smoothly back to q_home
+  // and the pose topic goes quiet.
+  ASSERT_TRUE(spin(milliseconds(2000), nullptr, [&] {
+    return !joints_.empty() &&
+           std::abs(joint_position(joints_.back()) - 0.35) < 1e-6;
+  })) << "joint target never returned to q_home";
   poses_.clear();
   joints_.clear();
   spin(milliseconds(200), nullptr);
@@ -1723,8 +1749,20 @@ TEST_F(HumanMappingNodeOutputTest, JointTargetsLeaveHomeGraduallyAfterALoss) {
   }
   ASSERT_TRUE(arrived);
 
-  // The person is lost and the targets fall back to q_home.
-  spin(std::chrono::milliseconds(600), nullptr);
+  // The person is lost and the targets glide smoothly back to q_home (no
+  // single-frame snap).
+  joints_.clear();
+  ASSERT_TRUE(spin(std::chrono::milliseconds(2000), nullptr, [&] {
+    return !joints_.empty() &&
+           std::abs(jointPosition(joints_.back(), joint) - 0.35) < 1e-6;
+  }));
+  double max_return_step = 0.0;
+  for (std::size_t i = 1; i < joints_.size(); ++i) {
+    max_return_step = std::max(
+        max_return_step, std::abs(jointPosition(joints_[i], joint) -
+                                  jointPosition(joints_[i - 1], joint)));
+  }
+  EXPECT_LT(max_return_step, 0.10);
   ASSERT_NEAR(jointPosition(joints_.back(), joint), 0.35, 1e-12);
 
   // They come back with the arm down. The targets start again from q_home,
@@ -1773,6 +1811,341 @@ TEST_F(HumanMappingNodeOutputTest, TargetsAreTheMeasuredAnglesWithoutAReference)
   }
   EXPECT_TRUE(arrived);
   EXPECT_LT(largest_step, 0.25);
+}
+
+// --- ZED SDK fitted skeleton orientation retargeting & C1 smoother tests ---
+
+struct TestMat3 {
+  double m[3][3];
+};
+
+TestMat3 testIdentity() {
+  return {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+}
+
+TestMat3 testTranspose(const TestMat3 &a) {
+  TestMat3 out{};
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      out.m[r][c] = a.m[c][r];
+    }
+  }
+  return out;
+}
+
+TestMat3 testMul(const TestMat3 &a, const TestMat3 &b) {
+  TestMat3 out{};
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      out.m[r][c] = a.m[r][0] * b.m[0][c] + a.m[r][1] * b.m[1][c] +
+                    a.m[r][2] * b.m[2][c];
+    }
+  }
+  return out;
+}
+
+Vec3 testMatVec(const TestMat3 &a, const Vec3 &v) {
+  return {a.m[0][0] * v.x + a.m[0][1] * v.y + a.m[0][2] * v.z,
+          a.m[1][0] * v.x + a.m[1][1] * v.y + a.m[1][2] * v.z,
+          a.m[2][0] * v.x + a.m[2][1] * v.y + a.m[2][2] * v.z};
+}
+
+TestMat3 testRotX(double a) {
+  const double c = std::cos(a);
+  const double s = std::sin(a);
+  return {{{1.0, 0.0, 0.0}, {0.0, c, -s}, {0.0, s, c}}};
+}
+
+TestMat3 testRotY(double a) {
+  const double c = std::cos(a);
+  const double s = std::sin(a);
+  return {{{c, 0.0, s}, {0.0, 1.0, 0.0}, {-s, 0.0, c}}};
+}
+
+TestMat3 testRotZ(double a) {
+  const double c = std::cos(a);
+  const double s = std::sin(a);
+  return {{{c, -s, 0.0}, {s, c, 0.0}, {0.0, 0.0, 1.0}}};
+}
+
+Quat matToQuat(const TestMat3 &r) {
+  const double tr = r.m[0][0] + r.m[1][1] + r.m[2][2];
+  double x = 0.0, y = 0.0, z = 0.0, w = 1.0;
+  if (tr > 0.0) {
+    const double s = std::sqrt(tr + 1.0) * 2.0;
+    w = 0.25 * s;
+    x = (r.m[2][1] - r.m[1][2]) / s;
+    y = (r.m[0][2] - r.m[2][0]) / s;
+    z = (r.m[1][0] - r.m[0][1]) / s;
+  } else if (r.m[0][0] > r.m[1][1] && r.m[0][0] > r.m[2][2]) {
+    const double s = std::sqrt(1.0 + r.m[0][0] - r.m[1][1] - r.m[2][2]) * 2.0;
+    w = (r.m[2][1] - r.m[1][2]) / s;
+    x = 0.25 * s;
+    y = (r.m[0][1] + r.m[1][0]) / s;
+    z = (r.m[0][2] + r.m[2][0]) / s;
+  } else if (r.m[1][1] > r.m[2][2]) {
+    const double s = std::sqrt(1.0 + r.m[1][1] - r.m[0][0] - r.m[2][2]) * 2.0;
+    w = (r.m[0][2] - r.m[2][0]) / s;
+    x = (r.m[0][1] + r.m[1][0]) / s;
+    y = 0.25 * s;
+    z = (r.m[1][2] + r.m[2][1]) / s;
+  } else {
+    const double s = std::sqrt(1.0 + r.m[2][2] - r.m[0][0] - r.m[1][1]) * 2.0;
+    w = (r.m[1][0] - r.m[0][1]) / s;
+    x = (r.m[0][2] + r.m[2][0]) / s;
+    y = (r.m[1][2] + r.m[2][1]) / s;
+    z = 0.25 * s;
+  }
+  const double n = std::sqrt(x * x + y * y + z * z + w * w);
+  return {x / n, y / n, z / n, w / n};
+}
+
+// Build a synthetic ZED BODY_38 PoseArray matching an exact G1 upper-body pose
+// expressed in a ZED coordinate system whose T-pose basis is b0.
+PoseArray makeFittedBody38PoseArray(
+    const TestMat3 &b0, double world_yaw, double waist_yaw, double waist_roll,
+    double waist_pitch, const std::array<double, 4> &q_left,
+    const std::array<double, 4> &q_right, bool include_local_positions = true) {
+  const TestMat3 b0_t = testTranspose(b0);
+  auto to_zed = [&](const TestMat3 &r_anat) -> Quat {
+    return matToQuat(testMul(b0, testMul(r_anat, b0_t)));
+  };
+  auto set_pose = [](geometry_msgs::msg::Pose &p, const Vec3 &pos,
+                     const Quat &q) {
+    p.position.x = pos.x;
+    p.position.y = pos.y;
+    p.position.z = pos.z;
+    p.orientation.x = q.x;
+    p.orientation.y = q.y;
+    p.orientation.z = q.z;
+    p.orientation.w = q.w;
+  };
+
+  PoseArray msg;
+  msg.poses.resize(kNumBody38Points);
+  for (auto &p : msg.poses) {
+    p.orientation.w = 1.0;
+  }
+
+  // Root orientation in world frame: R_world_pelvis = rotZ(world_yaw).
+  const Quat q_root = matToQuat(testMul(testRotZ(world_yaw), b0_t));
+  set_pose(msg.poses[0], {0.0, 0.0, 1.0}, q_root);
+
+  // Waist = intrinsic Z-X-Y.
+  const TestMat3 r_waist =
+      testMul(testRotZ(waist_yaw),
+              testMul(testRotX(waist_roll), testRotY(waist_pitch)));
+  set_pose(msg.poses[kSpine2],
+           include_local_positions ? testMatVec(b0, {0.0, 0.0, 0.13})
+                                   : Vec3{0.0, 0.0, 0.0},
+           to_zed(r_waist));
+
+  auto set_arm = [&](bool is_left, int sh_idx, int el_idx,
+                     const std::array<double, 4> &q) {
+    const double side = is_left ? 1.0 : -1.0;
+    const double tilt = side * 0.27931;
+    // Exact G1 shoulder_yaw_link orientation from URDF.
+    const TestMat3 r_ua_g1 =
+        testMul(testRotX(tilt),
+                testMul(testRotY(q[0]),
+                        testMul(testRotX(q[1] - tilt), testRotZ(q[2]))));
+    // Human upper arm relative to ZED T-pose.
+    const TestMat3 r_ua_human = testMul(r_ua_g1, testRotX(-side * 0.5 * kPi));
+    // Elbow local rotation in ZED matching G1's exact elbow link geometry.
+    const auto [u_g1, f_g1] = g1ArmUnitVectors(is_left, q[0], q[1], q[2], q[3]);
+    (void)u_g1;
+    const Vec3 f_in_ua = testMatVec(testTranspose(r_ua_g1), f_g1);
+    const double bend_from_straight = std::atan2(f_in_ua.x, -f_in_ua.z);
+    const TestMat3 r_el_human = testRotZ(-side * bend_from_straight);
+    set_pose(msg.poses[sh_idx], {0.0, 0.0, 0.0}, to_zed(r_ua_human));
+    set_pose(msg.poses[el_idx],
+             include_local_positions ? testMatVec(b0, {0.0, side * 0.26, 0.0})
+                                     : Vec3{0.0, 0.0, 0.0},
+             to_zed(r_el_human));
+  };
+  set_arm(true, kLeftShoulder, kLeftElbow, q_left);
+  set_arm(false, kRightShoulder, kRightElbow, q_right);
+  return msg;
+}
+
+TEST(BodyOrientations, RetargetsCoupledArmsWaistAndStraightArmTwistAcrossFrames) {
+  // Test RIGHT_HANDED_Z_UP_X_FWD (B0=I), RIGHT_HANDED_Z_UP -X fwd (B0=Rz(pi)),
+  // and RIGHT_HANDED_Y_UP (fwd=-Z, left=-X, up=+Y).
+  const TestMat3 b0_yup = {
+      {{0.0, -1.0, 0.0}, {0.0, 0.0, 1.0}, {-1.0, 0.0, 0.0}}};
+  const std::array<std::pair<const char *, TestMat3>, 3> bases{{
+      {"Z_UP_X_FWD", testIdentity()},
+      {"Z_UP_NEG_X_FWD", testRotZ(kPi)},
+      {"Y_UP", b0_yup},
+  }};
+
+  const std::array<double, 4> q_left{-0.9, 0.55, 0.45, 0.15};
+  // Right arm is nearly straight (elbow=1.42) with strong humeral yaw (-0.75):
+  // keypoint-only IK cannot observe shoulder_yaw here, but SO(3) IK must!
+  const std::array<double, 4> q_right{-0.3, -0.4, -0.75, 1.42};
+  const double waist_yaw = 0.35;
+  const double waist_roll = -0.15;
+  const double waist_pitch = 0.20;
+
+  for (const auto &[name, b0] : bases) {
+    const PoseArray poses_msg = makeFittedBody38PoseArray(
+        b0, radians(65.0), waist_yaw, waist_roll, waist_pitch, q_left, q_right,
+        true);
+    const BodyOrientations orient =
+        canonicalBodyOrientations(poses_msg, 0, 1, 2);
+    ASSERT_TRUE(orient.hasAny()) << name;
+
+    const JointAngles out =
+        estimateJointAngles(BodyPoints{}, nullptr, &orient);
+    for (std::size_t i = 0; i < kNumJoints; ++i) {
+      ASSERT_TRUE(out.valid[i]) << name << " joint " << i;
+    }
+    EXPECT_NEAR(out.values[kWaistYaw], waist_yaw, 0.01) << name;
+    EXPECT_NEAR(out.values[kWaistRoll], waist_roll, 0.01) << name;
+    EXPECT_NEAR(out.values[kWaistPitch], waist_pitch, 0.01) << name;
+    EXPECT_NEAR(out.values[kLeftShoulderPitch], q_left[0], 0.02) << name;
+    EXPECT_NEAR(out.values[kLeftShoulderRoll], q_left[1], 0.02) << name;
+    EXPECT_NEAR(out.values[kLeftShoulderYaw], q_left[2], 0.02) << name;
+    EXPECT_NEAR(out.values[kLeftElbowPitch], q_left[3], 0.08) << name;
+    EXPECT_NEAR(out.values[kRightShoulderPitch], q_right[0], 0.02) << name;
+    EXPECT_NEAR(out.values[kRightShoulderRoll], q_right[1], 0.02) << name;
+    EXPECT_NEAR(out.values[kRightShoulderYaw], q_right[2], 0.04) << name;
+    EXPECT_NEAR(out.values[kRightElbowPitch], q_right[3], 0.08) << name;
+  }
+
+  // Fallback basis detection without local_position_per_joint using world hips.
+  const BodyPoints world_pts = makePose(); // Facing +Y in world frame.
+  const PoseArray no_pos_msg = makeFittedBody38PoseArray(
+      testRotZ(kPi), kPi / 2.0, 0.0, 0.0, 0.0, q_left, q_right, false);
+  const BodyOrientations no_pos_orient =
+      canonicalBodyOrientations(no_pos_msg, 0, 1, 2);
+  const auto heading =
+      estimateHeadingYawFromOrientations(no_pos_orient, &world_pts);
+  ASSERT_TRUE(heading);
+  expectNear(*heading, kPi / 2.0, 1e-5);
+}
+
+TEST(BodyOrientations, CorruptedOrientationsAutomaticallyFallBackToKeypoints) {
+  BodyPoints pose = makePose();
+  setArmFromG1Shoulder(pose, true, -1.0, 0.5, 0.3, 0.2);
+
+  // Build orientations with the left arm pointing opposite to keypoints
+  // (pitched +1.5 instead of -1.0) while facing the same +Y world heading.
+  const PoseArray corrupted = makeFittedBody38PoseArray(
+      testIdentity(), kPi / 2.0, 0.0, 0.0, 0.0, {1.5, 0.1, 0.0, 0.2},
+      {0.0, 0.0, 0.0, 0.0}, true);
+  const BodyOrientations orient =
+      canonicalBodyOrientations(corrupted, 0, 1, 2);
+
+  const JointAngles out = estimateJointAngles(pose, nullptr, &orient);
+  ASSERT_TRUE(out.valid[kLeftShoulderPitch]);
+  ASSERT_TRUE(out.valid[kLeftShoulderRoll]);
+  EXPECT_NEAR(out.values[kLeftShoulderPitch], -1.0, 0.03);
+  EXPECT_NEAR(out.values[kLeftShoulderRoll], 0.5, 0.03);
+}
+
+TEST(OrientationFilter, SmoothsAlongShortestGeodesicAcrossHemisphereFlip) {
+  OrientationFilter filter(0.05);
+  BodyOrientations first;
+  first.global_root = matToQuat(testRotZ(0.2));
+  const auto o1 = filter.update(first, 1'000'000'000LL);
+  ASSERT_TRUE(o1.global_root);
+
+  // Same rotation rotated by +0.1 rad, represented with negated quaternion -q.
+  BodyOrientations second;
+  const Quat q2 = matToQuat(testRotZ(0.3));
+  second.global_root = Quat{-q2.x, -q2.y, -q2.z, -q2.w};
+  const auto o2 = filter.update(second, 1'033'000'000LL);
+  ASSERT_TRUE(o2.global_root);
+  const double yaw2 =
+      2.0 * std::atan2(o2.global_root->z, o2.global_root->w);
+  EXPECT_GT(yaw2, 0.2);
+  EXPECT_LT(yaw2, 0.3);
+}
+
+TEST(TrajectorySmoother, CriticallyDampedC1ZeroOvershootAndWithinLimits) {
+  std::array<double, kNumJoints> q_init{};
+  std::array<double, kNumJoints> q_min{};
+  std::array<double, kNumJoints> q_max{};
+  q_min.fill(-2.0);
+  q_max.fill(2.0);
+
+  const double max_vel = 3.0;
+  const double max_accel = 18.0;
+  TrajectorySmoother smoother(14.0, max_vel, max_accel, q_init, q_min, q_max);
+
+  std::array<double, kNumJoints> target{};
+  target[kLeftShoulderPitch] = 1.2;
+  target[kRightShoulderPitch] = -5.0; // Beyond q_min, must clamp to -2.0.
+
+  double prev_v = 0.0;
+  const double dt = 1.0 / 60.0;
+  for (int step = 0; step < 120; ++step) {
+    smoother.step(target, dt);
+    const double q = smoother.positions()[kLeftShoulderPitch];
+    const double v = smoother.velocities()[kLeftShoulderPitch];
+    EXPECT_LE(q, 1.2 + 1e-4) << "overshoot at step " << step;
+    EXPECT_LE(std::abs(v), max_vel + 1e-9);
+    EXPECT_LE(std::abs(v - prev_v) / dt, max_accel + 1e-6);
+    EXPECT_GE(smoother.positions()[kRightShoulderPitch], -2.0 - 1e-9);
+    prev_v = v;
+  }
+  EXPECT_NEAR(smoother.positions()[kLeftShoulderPitch], 1.2, 1e-3);
+  EXPECT_NEAR(smoother.positions()[kRightShoulderPitch], -2.0, 1e-3);
+  EXPECT_NEAR(smoother.velocities()[kLeftShoulderPitch], 0.0, 1e-2);
+}
+
+TEST_F(HumanMappingNodeOutputTest,
+       FittedSkeletonPosesDriveSmoothC1TargetsAndVelocities) {
+  ASSERT_TRUE(waitForNode());
+  // Standing facing +Y in world frame with a straight right arm rotated by
+  // humeral yaw = -0.65 rad (unobservable from keypoints alone).
+  const std::array<double, 4> q_left{-0.85, 0.50, 0.35, 0.20};
+  const std::array<double, 4> q_right{-0.25, -0.35, -0.65, 1.385};
+  BodyPoints pts = makePose();
+  setArmFromG1Shoulder(pts, true, q_left[0], q_left[1], q_left[2], q_left[3]);
+  setArmFromG1Shoulder(pts, false, q_right[0], q_right[1], q_right[2],
+                       q_right[3]);
+
+  Object obj = encodePose(pts, 2);
+  obj.label_id = 3;
+  obj.confidence = 92.0F;
+  obj.tracking_available = true;
+  obj.tracking_state = 1;
+  obj.skeleton_available = true;
+
+  PoseArray poses_msg = makeFittedBody38PoseArray(
+      testIdentity(), kPi / 2.0, 0.0, 0.0, 0.0, q_left, q_right, true);
+  poses_msg.header.frame_id = "test_world";
+
+  joints_.clear();
+  double max_vel_seen = 0.0;
+  for (int i = 0; i < 60; ++i) {
+    stamp_ns_ += 33'000'000LL;
+    ObjectsStamped skel_msg;
+    skel_msg.header.stamp.sec = static_cast<int32_t>(stamp_ns_ / 1'000'000'000LL);
+    skel_msg.header.stamp.nanosec =
+        static_cast<uint32_t>(stamp_ns_ % 1'000'000'000LL);
+    skel_msg.header.frame_id = "test_world";
+    skel_msg.objects.push_back(obj);
+    poses_msg.header.stamp = skel_msg.header.stamp;
+    poses_pub_->publish(poses_msg);
+    skeleton_pub_->publish(skel_msg);
+    spin(std::chrono::milliseconds(20), nullptr);
+    if (!joints_.empty() && !joints_.back().velocity.empty()) {
+      for (double v : joints_.back().velocity) {
+        max_vel_seen = std::max(max_vel_seen, std::abs(v));
+      }
+    }
+  }
+
+  ASSERT_FALSE(joints_.empty());
+  const auto &last = joints_.back();
+  ASSERT_EQ(last.velocity.size(), kNumJoints);
+  EXPECT_GT(max_vel_seen, 0.2); // Published non-zero smooth velocity during glide.
+  EXPECT_NEAR(jointPosition(last, "left_shoulder_pitch_joint"), q_left[0], 0.05);
+  EXPECT_NEAR(jointPosition(last, "left_shoulder_roll_joint"), q_left[1], 0.05);
+  EXPECT_NEAR(jointPosition(last, "right_shoulder_yaw_joint"), q_right[2], 0.08);
 }
 
 } // namespace

@@ -1,6 +1,7 @@
 human_mapping_node:
   ros__parameters:
     input_skeleton_topic: "/zed_fusion/body_trk/skeletons"
+    input_poses_topic: "/zed_fusion/body_trk/skeleton_poses"
     joint_command_topic: "/human/upper_body_targets"
     collider_topic: "/human/body_colliders"
     pose_topic: "/human/pose"
@@ -38,11 +39,19 @@ human_mapping_node:
     # How long a capsule is kept without a measurement. It also holds all the
     # capsules of a body that is missing from the skeleton messages.
     capsule_missing_hold_sec: 0.25
-    # dt-aware One-Euro adaptive filter on solved G1 joint angles.
-    angle_min_cutoff_hz: 1.6
-    angle_beta: 0.45
+    # Geodesic SLERP pre-filter on ZED body-fitted joint orientations.
+    orientation_time_constant_sec: 0.035
+    orientation_match_timeout_sec: 0.2
+    # dt-aware One-Euro adaptive pre-filter on solved G1 joint angles.
+    angle_min_cutoff_hz: 1.8
+    angle_beta: 0.25
     angle_d_cutoff_hz: 1.0
-    angle_max_rate_deg: 220.0
+    angle_max_rate_deg: 260.0
+    # Critically-damped (zeta = 1.0) 60 Hz trajectory smoother for C1 position
+    # and velocity output without 30 Hz stair-stepping or glitch jerks.
+    trajectory_natural_freq_rad_s: 14.0
+    trajectory_max_velocity_rad_s: 3.0
+    trajectory_max_acceleration_rad_s2: 18.0
     # Smoothing of the heading in pose_topic, per skeleton message.
     heading_ema_alpha: 0.25
     # A pelvis this far from the filtered one, or a heading this far from the
