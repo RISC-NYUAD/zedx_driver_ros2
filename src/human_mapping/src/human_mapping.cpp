@@ -1094,6 +1094,23 @@ BodyOrientations canonicalBodyOrientations(const PoseArray &poses_msg,
     copy(kLeftHip, 18);
     copy(kRightHip, 22);
   }
+
+  // Reject uninitialized zero-bone / all-identity T-pose frames that ZED
+  // Fusion occasionally emits mid-motion.
+  bool any_nonzero_pos = false;
+  bool any_nonidentity_rot =
+      out.global_root && std::abs(out.global_root->w) < 1.0 - 1e-5;
+  for (std::size_t idx = 1; idx < kNumBody38Points; ++idx) {
+    if (out.local_pos[idx] && norm(*out.local_pos[idx]) > 1e-3) {
+      any_nonzero_pos = true;
+    }
+    if (out.local[idx] && std::abs(out.local[idx]->w) < 1.0 - 1e-5) {
+      any_nonidentity_rot = true;
+    }
+  }
+  if (!any_nonzero_pos && !any_nonidentity_rot) {
+    return {};
+  }
   return out;
 }
 
@@ -1370,21 +1387,32 @@ JointAngles estimateJointAngles(
         // Exact ZED T-pose to G1 shoulder_yaw_link orientation mapping.
         const Mat3 r_ua_des = matMul(r_ua_human, rotX(side * 0.5 * kPi));
 
+        std::optional<Vec3> f_kp;
+        if (r_world_torso_true && validPoint(points[elbow_idx]) &&
+            validPoint(points[wrist_idx])) {
+          const Vec3 forearm = *points[wrist_idx] - *points[elbow_idx];
+          const double fore_len = norm(forearm);
+          if (std::isfinite(fore_len) && fore_len >= kMinForearmM &&
+              fore_len <= kMaxForearmM) {
+            f_kp = matVec(matTranspose(*r_world_torso_true),
+                          forearm * (1.0 / fore_len));
+          }
+        }
         std::optional<Vec3> f_des;
         if (orientations->local[elbow_idx]) {
           const Mat3 r_el =
               toAnatomical(orientations->local[elbow_idx], b0, b0_t);
           const Mat3 r_fa_human = matMul(r_ua_human, r_el);
           f_des = normalize(matVec(r_fa_human, rest_arm));
-        } else if (r_world_torso_true && validPoint(points[elbow_idx]) &&
-                   validPoint(points[wrist_idx])) {
-          const Vec3 forearm = *points[wrist_idx] - *points[elbow_idx];
-          const double fore_len = norm(forearm);
-          if (std::isfinite(fore_len) && fore_len >= kMinForearmM &&
-              fore_len <= kMaxForearmM) {
-            f_des = matVec(matTranspose(*r_world_torso_true),
-                           forearm * (1.0 / fore_len));
+          // ZED body fitting can drop elbow orientation to identity (straight)
+          // while keypoints clearly show a bent elbow; rescue from keypoints.
+          const bool elbow_near_identity =
+              std::abs(orientations->local[elbow_idx]->w) > 0.9995;
+          if (elbow_near_identity && f_kp && dot(u_des, *f_kp) < 0.90) {
+            f_des = f_kp;
           }
+        } else if (f_kp) {
+          f_des = f_kp;
         }
 
         const auto q_arm =

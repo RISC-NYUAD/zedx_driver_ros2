@@ -326,6 +326,9 @@ extractBodyJointPoses(const sl::Bodies &bodies, const sl::BodyData &body) {
   const bool root_valid =
       copyNormalizedQuaternion(body.global_root_orientation,
                                poses[0].orientation);
+  bool any_nonidentity_rot =
+      root_valid && std::abs(poses[0].orientation.w) < 1.0 - 1e-5;
+  bool any_nonzero_local_pos = false;
 
   bool any_local_valid = false;
   for (std::size_t j = 1; j < count; ++j) {
@@ -333,17 +336,30 @@ extractBodyJointPoses(const sl::Bodies &bodies, const sl::BodyData &body) {
       const auto &lp = body.local_position_per_joint[j];
       if (std::isfinite(lp[0]) && std::isfinite(lp[1]) &&
           std::isfinite(lp[2])) {
-        poses[j].position.x = static_cast<double>(lp[0]);
-        poses[j].position.y = static_cast<double>(lp[1]);
-        poses[j].position.z = static_cast<double>(lp[2]);
+        const double px = static_cast<double>(lp[0]);
+        const double py = static_cast<double>(lp[1]);
+        const double pz = static_cast<double>(lp[2]);
+        poses[j].position.x = px;
+        poses[j].position.y = py;
+        poses[j].position.z = pz;
+        if (px * px + py * py + pz * pz > 1e-6) {
+          any_nonzero_local_pos = true;
+        }
       }
     }
     if (copyNormalizedQuaternion(body.local_orientation_per_joint[j],
                                  poses[j].orientation)) {
       any_local_valid = true;
+      if (std::abs(poses[j].orientation.w) < 1.0 - 1e-5) {
+        any_nonidentity_rot = true;
+      }
     }
   }
-  if (!root_valid && !any_local_valid) {
+  // ZED Fusion occasionally emits uninitialized frames with zero bone lengths
+  // and all-identity [0,0,0,1] T-pose quaternions; drop them so downstream
+  // orientation filters are not pulled toward T-pose mid-motion.
+  if ((!root_valid && !any_local_valid) ||
+      (!any_nonzero_local_pos && !any_nonidentity_rot)) {
     return {};
   }
   return poses;
@@ -1665,10 +1681,12 @@ void ZedBodyFusionNode::processFusion() {
   auto message =
       toRosMessage(bodies, pub_body_poses_ ? &poses_msg : nullptr);
   recordFusedMessage(!message.objects.empty());
-  pub_bodies_->publish(std::move(message));
+  // Publish poses before skeletons so downstream consumers matching on
+  // skeleton callbacks already hold the same-timestamp orientations.
   if (pub_body_poses_) {
     pub_body_poses_->publish(std::move(poses_msg));
   }
+  pub_bodies_->publish(std::move(message));
   if (publish_per_camera_skeletons_ &&
       !per_camera_bodies_retrieved_this_cycle_) {
     publishPerCameraBodies();

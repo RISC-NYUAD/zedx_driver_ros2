@@ -2053,6 +2053,48 @@ TEST(BodyOrientations, WaistYawUsesShoulderBaselineWhenZedSpineDoesNotTwist) {
   EXPECT_NEAR(out.values[kLeftShoulderYaw], 0.0, 0.04);
 }
 
+TEST(BodyOrientations, RejectsZeroBoneAllIdentityPoisonFrameAndRescuesDroppedElbow) {
+  // Zero bone lengths + all-identity [0,0,0,1] quaternions (observed from ZED
+  // Fusion mid-motion) must be rejected instead of pulling filters to T-pose.
+  PoseArray poison;
+  poison.poses.resize(34);
+  poison.poses[0].position.x = 3.2;
+  poison.poses[0].position.y = -1.1;
+  poison.poses[0].position.z = 0.9;
+  for (auto &p : poison.poses) {
+    p.orientation.w = 1.0;
+  }
+  EXPECT_FALSE(canonicalBodyOrientations(poison, 0, 1, 1).hasAny());
+
+  // BODY_34 valid poses with dropped (identity) left elbow quaternion should
+  // still recover the bent elbow from 3D wrist/elbow keypoints.
+  const std::array<double, 4> q_left{-0.7, 0.3, 0.1, 0.15};
+  BodyPoints pts = makePose();
+  setArmFromG1Shoulder(pts, true, q_left[0], q_left[1], q_left[2], q_left[3]);
+  const PoseArray body38 = makeFittedBody38PoseArray(
+      testIdentity(), kPi / 2.0, 0.0, 0.0, 0.0, q_left, {0.0, 0.0, 0.0, 1.385},
+      true);
+  PoseArray body34;
+  body34.poses.resize(34);
+  for (auto &p : body34.poses) {
+    p.orientation.w = 1.0;
+  }
+  body34.poses[0] = body38.poses[0];
+  body34.poses[2] = body38.poses[kSpine2];
+  body34.poses[5] = body38.poses[kLeftShoulder];
+  body34.poses[6].position = body38.poses[kLeftElbow].position;
+  // Simulate ZED dropping LEFT_ELBOW orientation to identity [0,0,0,1].
+  body34.poses[6].orientation.w = 1.0;
+  body34.poses[12] = body38.poses[kRightShoulder];
+  body34.poses[13] = body38.poses[kRightElbow];
+
+  const BodyOrientations orient = canonicalBodyOrientations(body34, 0, 1, 1);
+  ASSERT_TRUE(orient.hasAny());
+  const JointAngles out = estimateJointAngles(pts, nullptr, &orient);
+  ASSERT_TRUE(out.valid[kLeftElbowPitch]);
+  EXPECT_NEAR(out.values[kLeftElbowPitch], q_left[3], 0.08);
+}
+
 TEST(BodyOrientations, CorruptedOrientationsAutomaticallyFallBackToKeypoints) {
   BodyPoints pose = makePose();
   setArmFromG1Shoulder(pose, true, -1.0, 0.5, 0.3, 0.2);
