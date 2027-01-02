@@ -2130,6 +2130,8 @@ HumanMappingNode::HumanMappingNode(const rclcpp::NodeOptions &options)
   stale_timeout_sec_ = declare_parameter<double>("stale_timeout_sec", 1.0);
   min_confidence_ = declare_parameter<double>("min_confidence", 30.0);
   require_body_38_ = declare_parameter<bool>("require_body_38", false);
+  publish_joint_targets_ =
+      declare_parameter<bool>("publish_joint_targets", true);
   const double selection_switch_margin =
       declare_parameter<double>("selection_switch_margin", 10.0);
   const int selection_switch_frames = static_cast<int>(
@@ -2272,7 +2274,9 @@ HumanMappingNode::HumanMappingNode(const rclcpp::NodeOptions &options)
   sensor_qos.best_effort();
   sensor_qos.durability_volatile();
 
-  joint_pub_ = create_publisher<JointState>(joint_command_topic_, sensor_qos);
+  if (publish_joint_targets_) {
+    joint_pub_ = create_publisher<JointState>(joint_command_topic_, sensor_qos);
+  }
   collider_pub_ = create_publisher<CapsuleArray>(collider_topic_, sensor_qos);
   pose_pub_ = create_publisher<PoseStamped>(pose_topic_, sensor_qos);
   skeleton_sub_ = create_subscription<ObjectsStamped>(
@@ -2774,6 +2778,9 @@ bool HumanMappingNode::isStale(const std::optional<int64_t> &result_time_ns,
 void HumanMappingNode::publishJointCommand(
     const Time &stamp, const std::array<double, kNumJoints> &q_des,
     const std::array<double, kNumJoints> &qd_des) {
+  if (!joint_pub_) {
+    return;
+  }
   JointState msg;
   msg.header.stamp = stamp;
   msg.name = joint_names_;

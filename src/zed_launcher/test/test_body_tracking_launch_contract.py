@@ -63,8 +63,10 @@ def test_body_tracking_defaults_in_yaml():
         "camera_fps": 30,
         "fusion_publish_rate_hz": 30.0,
         "fusion_diagnostics_rate_hz": 1.0,
-        "body_model": "HUMAN_BODY_ACCURATE",
-        "body_format": "BODY_34",
+        "body_model": "HUMAN_BODY_MEDIUM",
+        "body_format": "BODY_18",
+        "image_publish_rate_hz": 30.0,
+        "image_jpeg_quality": 85,
         "confidence_threshold": 70.0,
         "overlay_min_confidence": 70.0,
         "single_body_switch_frames": 30,
@@ -83,7 +85,7 @@ def test_body_tracking_defaults_in_yaml():
         "fusion_minimum_allowed_keypoints": 7,
         "sender_tracking_enabled": True,
         "fusion_tracking_enabled": True,
-        "body_fitting_enabled": True,
+        "body_fitting_enabled": False,
     }
 
     assert {name: params.get(name) for name in expected_defaults} == expected_defaults

@@ -18,6 +18,7 @@ RUN apt update && apt upgrade -y
 # Basic tools + ROS 2 apt repository
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
+    git \
     gnupg2 \
     lsb-release \
     ca-certificates \
@@ -37,7 +38,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-colcon-common-extensions \
     python3-rosdep \
     python3-vcstool \
+    python3-opencv \
     python3-pip \
+    python3-pytest \
     libyaml-cpp-dev \
     libeigen3-dev \
     libopencv-dev \
@@ -49,6 +52,28 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tmux
 
 COPY dependencies/ /workspace/ros2_ws/src/dependencies
+
+# Learned RGB retargeting stack: PyTorch (CUDA 12.8 for RTX 50-series sm_120),
+# YanjieZe/GMR (MuJoCo + mink IK), and self-contained NLF TorchScript weights.
+# Keep numpy<2 for Ubuntu 24.04 / ROS 2 Jazzy binary compatibility.
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu128 \
+        torch torchvision "numpy<2"
+
+RUN pip install --no-cache-dir --ignore-installed scipy \
+        "numpy<2" \
+        "scipy>=1.14,<1.16" \
+        mujoco \
+        mink \
+        "qpsolvers[daqp]" \
+        loop-rate-limiters \
+        imageio \
+        rich && \
+    git clone --depth 1 https://github.com/YanjieZe/GMR.git /opt/GMR && \
+    pip install --no-cache-dir --no-deps -e /opt/GMR
+
+RUN mkdir -p /opt/nlf/models && \
+    curl -fL --retry 3 -o /opt/nlf/models/nlf_l_multi_0.3.2.patch6.torchscript \
+        https://github.com/isarandi/nlf/releases/download/v0.3.2/nlf_l_multi_0.3.2.patch6.torchscript
 
 WORKDIR /workspace/ros2_ws
 

@@ -1,0 +1,54 @@
+nlf_retargeting_node:
+  ros__parameters:
+    # Subscribes to any active camera in this list and auto-selects the
+    # best front-facing view using /human/pose + static camera TFs.
+    camera_names: ["zed_left", "zed_center", "zed_right", "zed"]
+    joint_command_topic: "/human/upper_body_targets"
+    human_pose_topic: "/human/pose"
+    world_frame: "fusion_world"
+
+    # NLF TorchScript model with built-in multi-person detector + smplfitter.
+    model_path: "/opt/nlf/models/nlf_l_multi_0.3.2.patch6.torchscript"
+    nlf_model_name: "smpl"
+    nlf_num_aug: 1
+    nlf_max_detections: 3
+    nlf_detector_threshold: 0.35
+    nlf_use_fp16: false
+    # Downscale 1080p RGB to 960x540 before NLF to keep latency low with full accuracy.
+    max_image_width: 960
+
+    # GMR (MuJoCo + mink) retargeting settings.
+    actual_human_height: 1.72
+    gmr_solver: "daqp"
+    gmr_damping: 0.5
+    gmr_max_iter: 8
+    level_pelvis: true
+
+    # 60 Hz C1 smoothing matching human_mapping / g1_cbf contract.
+    publish_rate_hz: 60.0
+    stale_timeout_sec: 1.0
+    image_stale_sec: 0.5
+    pose_stale_sec: 0.6
+    angle_min_cutoff_hz: 2.0
+    angle_beta: 0.35
+    angle_d_cutoff_hz: 1.0
+    angle_max_rate_deg: 280.0
+    trajectory_natural_freq_rad_s: 14.0
+    trajectory_max_velocity_rad_s: 3.0
+    trajectory_max_acceleration_rad_s2: 18.0
+
+    joint_names:
+      - waist_yaw_joint
+      - waist_roll_joint
+      - waist_pitch_joint
+      - left_shoulder_pitch_joint
+      - left_shoulder_roll_joint
+      - left_shoulder_yaw_joint
+      - left_elbow_joint
+      - right_shoulder_pitch_joint
+      - right_shoulder_roll_joint
+      - right_shoulder_yaw_joint
+      - right_elbow_joint
+    q_home: [0.0, 0.0, 0.0, 0.35, 0.18, 0.0, 0.87, 0.35, -0.18, 0.0, 0.87]
+    q_min: [-2.094, -0.416, -0.416, -2.471, -1.271, -2.094, -0.838, -2.471, -1.801, -2.094, -0.838]
+    q_max: [2.094, 0.416, 0.416, 2.136, 1.801, 2.094, 1.676, 2.136, 1.271, 2.094, 1.676]

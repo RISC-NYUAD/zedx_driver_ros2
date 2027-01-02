@@ -7,6 +7,8 @@
     stream_ports: [30000]
     camera_resolution: HD720
     camera_fps: 60
+    image_publish_rate_hz: 30.0
+    image_jpeg_quality: 85
     fusion_publish_rate_hz: 60.0
     camera_body_fallback_minimum_cameras: 1
     body_model: HUMAN_BODY_ACCURATE

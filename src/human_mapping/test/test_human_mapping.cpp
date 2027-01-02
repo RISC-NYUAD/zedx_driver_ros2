@@ -2218,5 +2218,72 @@ TEST_F(HumanMappingNodeOutputTest,
   EXPECT_NEAR(jointPosition(last, "right_shoulder_yaw_joint"), q_right[2], 0.08);
 }
 
+TEST(HumanMappingPublishFlagTest,
+     PublishJointTargetsFalseSuppressesJointTopicOnly) {
+  const bool initialized_here = !rclcpp::ok();
+  if (initialized_here) {
+    rclcpp::init(0, nullptr);
+  }
+  {
+    rclcpp::NodeOptions opts;
+    opts.parameter_overrides({
+        {"input_skeleton_topic", "/hm_flag_test/skeletons"},
+        {"input_poses_topic", "/hm_flag_test/skeleton_poses"},
+        {"joint_command_topic", "/hm_flag_test/upper_body_targets"},
+        {"collider_topic", "/hm_flag_test/body_colliders"},
+        {"pose_topic", "/hm_flag_test/pose"},
+        {"publish_rate_hz", 50.0},
+        {"publish_joint_targets", false},
+    });
+    auto node = std::make_shared<HumanMappingNode>(opts);
+    auto helper = std::make_shared<rclcpp::Node>("hm_flag_test_helper");
+
+    rclcpp::QoS sensor_qos(rclcpp::KeepLast(1));
+    sensor_qos.best_effort();
+    sensor_qos.durability_volatile();
+
+    std::size_t joint_count = 0;
+    std::size_t collider_count = 0;
+    std::size_t pose_count = 0;
+    auto jsub = helper->create_subscription<JointState>(
+        "/hm_flag_test/upper_body_targets", sensor_qos,
+        [&](const JointState::SharedPtr) { ++joint_count; });
+    auto csub = helper->create_subscription<CapsuleArray>(
+        "/hm_flag_test/body_colliders", sensor_qos,
+        [&](const CapsuleArray::SharedPtr) { ++collider_count; });
+    auto psub = helper->create_subscription<PoseStamped>(
+        "/hm_flag_test/pose", sensor_qos,
+        [&](const PoseStamped::SharedPtr) { ++pose_count; });
+    auto spub = helper->create_publisher<ObjectsStamped>(
+        "/hm_flag_test/skeletons", sensor_qos);
+
+    rclcpp::executors::SingleThreadedExecutor exec;
+    exec.add_node(node);
+    exec.add_node(helper);
+
+    Object obj = encodePose(makePose(), 0);
+    obj.label_id = 1;
+    obj.confidence = 90.0F;
+    obj.tracking_available = true;
+    obj.tracking_state = 1;
+    obj.skeleton_available = true;
+
+    for (int i = 0; i < 15; ++i) {
+      ObjectsStamped msg;
+      msg.header.frame_id = "test_world";
+      msg.objects.push_back(obj);
+      spub->publish(msg);
+      exec.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    EXPECT_EQ(joint_count, 0u);
+    EXPECT_GT(collider_count, 0u);
+    EXPECT_GT(pose_count, 0u);
+  }
+  if (initialized_here && rclcpp::ok()) {
+    rclcpp::shutdown();
+  }
+}
+
 } // namespace
 } // namespace human_mapping

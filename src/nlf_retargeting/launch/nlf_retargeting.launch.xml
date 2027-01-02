@@ -1,0 +1,13 @@
+<launch>
+  <arg name="config" default="$(find-pkg-share nlf_retargeting)/config/nlf_retargeting.yaml"/>
+  <arg name="publish_rate_hz" default="60.0"/>
+  <arg name="joint_command_topic" default="/human/upper_body_targets"/>
+  <arg name="human_pose_topic" default="/human/pose"/>
+
+  <node pkg="nlf_retargeting" exec="nlf_retargeting_node" name="nlf_retargeting_node" output="screen">
+    <param from="$(var config)"/>
+    <param name="publish_rate_hz" value="$(var publish_rate_hz)"/>
+    <param name="joint_command_topic" value="$(var joint_command_topic)"/>
+    <param name="human_pose_topic" value="$(var human_pose_topic)"/>
+  </node>
+</launch>

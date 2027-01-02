@@ -147,13 +147,16 @@ def test_launch_contract_is_single_camera_fusion_with_canonical_overlay():
     assert single["camera_body_fallback_minimum_cameras"] == 1
     assert single["publish_per_camera_skeletons"] is False
     assert single["sender_tracking_enabled"] is False
-    assert single["body_fitting_enabled"] is True
-    assert base["body_model"] == "HUMAN_BODY_ACCURATE"
-    assert base["body_format"] == "BODY_34"
+    assert single["body_fitting_enabled"] is False
+    assert base["body_model"] == "HUMAN_BODY_MEDIUM"
+    assert base["body_format"] == "BODY_18"
+    assert base["image_publish_rate_hz"] == 30.0
+    assert base["image_jpeg_quality"] == 85
     assert base["depth_mode"] == "NEURAL"
     assert base["confidence_threshold"] == 70.0
     assert base["output_poses_topic"] == "body_trk/skeleton_poses"
     assert base["fusion_skeleton_smoothing"] == 0.15
+    assert base["body_fitting_enabled"] is False
 
     rviz = RVIZ_PATH.read_text(encoding="utf-8")
     assert "/zed_fusion/body_trk/skeletons" in rviz

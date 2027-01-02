@@ -8,11 +8,13 @@
     camera_resolution: HD1080
     camera_fps: 30
     depth_mode: NEURAL
-    body_model: HUMAN_BODY_ACCURATE
-    body_format: BODY_34
+    body_model: HUMAN_BODY_MEDIUM
+    body_format: BODY_18
     confidence_threshold: 70.0
     overlay_min_confidence: 70.0
     overlay_max_skeleton_age_sec: 0.5
+    image_publish_rate_hz: 30.0
+    image_jpeg_quality: 85
     single_body_enabled: true
     single_body_switch_margin: 10.0
     single_body_switch_frames: 30
@@ -35,7 +37,7 @@
     fusion_minimum_allowed_keypoints: 7
     sender_tracking_enabled: true
     fusion_tracking_enabled: true
-    body_fitting_enabled: true
+    body_fitting_enabled: false
     set_as_static: true
     allow_reduced_precision_inference: false
     sdk_gpu_id: -1

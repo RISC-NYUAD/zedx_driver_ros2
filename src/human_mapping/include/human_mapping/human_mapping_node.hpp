@@ -603,6 +603,8 @@ private:
 
   bool require_body_38_ = false;
 
+  bool publish_joint_targets_ = true;
+
   double point_filter_reset_gap_sec_ = 0.5;
 
   std::array<double, kNumJoints> last_target_{};

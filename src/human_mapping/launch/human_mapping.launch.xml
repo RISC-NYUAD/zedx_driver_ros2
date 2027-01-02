@@ -19,16 +19,28 @@
   <arg name="sphere_interpolation_level" default="0"/>
   <arg name="sphere_radius_gain" default="1.0"/>
   <arg name="config" default="$(find-pkg-share human_mapping)/config/human_mapping.yaml"/>
+  <arg name="use_nlf_retargeting" default="true"/>
+  <arg name="nlf_config" default="$(find-pkg-share nlf_retargeting)/config/nlf_retargeting.yaml"/>
 
   <node pkg="human_mapping" exec="human_mapping_node" name="human_mapping_node" output="screen">
     <param from="$(var config)"/>
     <param name="input_skeleton_topic" value="$(var input_skeleton_topic)"/>
     <param name="input_poses_topic" value="$(var input_poses_topic)"/>
     <param name="publish_rate_hz" value="$(var publish_rate_hz)"/>
+    <param name="publish_joint_targets" value="$(eval &quot;'$(var use_nlf_retargeting)'.lower() != 'true'&quot;)"/>
     <param name="joint_command_topic" value="$(var joint_command_topic)"/>
     <param name="pose_topic" value="$(var pose_topic)"/>
     <param name="collider_topic" value="$(var body_collider_topic)"/>
   </node>
+
+  <group if="$(var use_nlf_retargeting)">
+    <node pkg="nlf_retargeting" exec="nlf_retargeting_node" name="nlf_retargeting_node" output="screen">
+      <param from="$(var nlf_config)"/>
+      <param name="publish_rate_hz" value="$(var publish_rate_hz)"/>
+      <param name="joint_command_topic" value="$(var joint_command_topic)"/>
+      <param name="human_pose_topic" value="$(var pose_topic)"/>
+    </node>
+  </group>
 
   <group if="$(var enable_hand_mapping)">
     <node pkg="human_mapping" exec="zed_hand_mapping_node" name="zed_hand_mapping_node" output="screen">
