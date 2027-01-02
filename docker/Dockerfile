@@ -53,27 +53,34 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY dependencies/ /workspace/ros2_ws/src/dependencies
 
-# Learned RGB retargeting stack: PyTorch (CUDA 12.8 for RTX 50-series sm_120),
-# YanjieZe/GMR (MuJoCo + mink IK), and self-contained NLF TorchScript weights.
+# Learned RGB retargeting stack (workstation x86_64 only; ZED Box only streams cameras).
+# PyTorch CUDA 12.8 for RTX 50-series (sm_120), YanjieZe/GMR, and NLF TorchScript weights.
 # Keep numpy<2 for Ubuntu 24.04 / ROS 2 Jazzy binary compatibility.
-RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu128 \
-        torch torchvision "numpy<2"
+RUN if [ "$(uname -m)" = "x86_64" ]; then \
+        pip install --no-cache-dir --default-timeout=120 \
+            --index-url https://download.pytorch.org/whl/cu128 \
+            torch torchvision "numpy<2"; \
+    fi
 
-RUN pip install --no-cache-dir --ignore-installed scipy \
-        "numpy<2" \
-        "scipy>=1.14,<1.16" \
-        mujoco \
-        mink \
-        "qpsolvers[daqp]" \
-        loop-rate-limiters \
-        imageio \
-        rich && \
-    git clone --depth 1 https://github.com/YanjieZe/GMR.git /opt/GMR && \
-    pip install --no-cache-dir --no-deps -e /opt/GMR
+RUN if [ "$(uname -m)" = "x86_64" ]; then \
+        pip install --no-cache-dir --default-timeout=120 --ignore-installed scipy \
+            "numpy<2" \
+            "scipy>=1.14,<1.16" \
+            mujoco \
+            mink \
+            "qpsolvers[daqp]" \
+            loop-rate-limiters \
+            imageio \
+            rich && \
+        git clone --depth 1 https://github.com/YanjieZe/GMR.git /opt/GMR && \
+        pip install --no-cache-dir --no-deps --no-build-isolation -e /opt/GMR; \
+    fi
 
-RUN mkdir -p /opt/nlf/models && \
-    curl -fL --retry 3 -o /opt/nlf/models/nlf_l_multi_0.3.2.patch6.torchscript \
-        https://github.com/isarandi/nlf/releases/download/v0.3.2/nlf_l_multi_0.3.2.patch6.torchscript
+RUN if [ "$(uname -m)" = "x86_64" ]; then \
+        mkdir -p /opt/nlf/models && \
+        curl -fL --retry 3 -o /opt/nlf/models/nlf_l_multi_0.3.2.patch6.torchscript \
+            https://github.com/isarandi/nlf/releases/download/v0.3.2/nlf_l_multi_0.3.2.patch6.torchscript; \
+    fi
 
 WORKDIR /workspace/ros2_ws
 
