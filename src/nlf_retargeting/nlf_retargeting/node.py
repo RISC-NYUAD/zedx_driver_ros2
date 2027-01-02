@@ -62,6 +62,15 @@ class NlfRetargetingNode(Node):
             self.declare_parameter("human_pose_topic", "/human/pose").value
         )
         self.world_frame = str(self.declare_parameter("world_frame", "fusion_world").value)
+        self.robot_pelvis_frame = str(
+            self.declare_parameter("robot_pelvis_frame", "pelvis").value
+        )
+        self.robot_exclusion_radius_m = float(
+            self.declare_parameter("robot_exclusion_radius_m", 0.32).value
+        )
+        self.robot_tf_timeout_sec = float(
+            self.declare_parameter("robot_tf_timeout_sec", 1.0).value
+        )
 
         self.model_path = str(self.declare_parameter("model_path", DEFAULT_MODEL_PATH).value)
         self.nlf_model_name = str(self.declare_parameter("nlf_model_name", "smpl").value)
@@ -274,6 +283,26 @@ class NlfRetargetingNode(Node):
                 continue
         return self._tf_cache
 
+    def _lookup_robot_pelvis_world(self) -> Optional[np.ndarray]:
+        if not self.robot_pelvis_frame or self.robot_exclusion_radius_m <= 0.0:
+            return None
+        try:
+            tf = self._tf_buffer.lookup_transform(
+                self.world_frame, self.robot_pelvis_frame, rclpy.time.Time()
+            )
+        except Exception:
+            return None
+        stamp = tf.header.stamp
+        is_static = stamp.sec == 0 and stamp.nanosec == 0
+        if not is_static and self.robot_tf_timeout_sec > 0.0:
+            tf_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+            age_sec = (self.get_clock().now().nanoseconds - tf_ns) * 1e-9
+            if not math.isfinite(age_sec) or age_sec > self.robot_tf_timeout_sec or age_sec < -0.5:
+                return None
+        t = tf.transform.translation
+        pos = np.array([t.x, t.y, t.z], dtype=np.float64)
+        return pos if np.all(np.isfinite(pos)) else None
+
     def _inference_loop(self) -> None:
         last_log_t = time.monotonic()
         frames_done = 0
@@ -306,12 +335,14 @@ class NlfRetargetingNode(Node):
                 continue
 
             cam_tfs = self._lookup_camera_tfs(active)
+            robot_pos_world = self._lookup_robot_pelvis_world()
             cam = self._camera_selector.select(
                 active_cameras=active,
                 now_sec=now,
                 human_pos_world=human_pos,
                 human_yaw_world=human_yaw,
                 camera_poses_world=cam_tfs,
+                robot_pos_world=robot_pos_world,
             )
             if cam is None:
                 continue
@@ -344,20 +375,26 @@ class NlfRetargetingNode(Node):
             det = self._nlf.infer(rgb, intrinsic_matrix=k_mat)
             t1 = time.monotonic()
 
-            # Transform /human/pose into active camera optical frame for person matching.
+            # Transform /human/pose and robot pelvis into active camera optical frame.
             target_pelvis_cv = None
+            robot_pelvis_cv = None
             r_world_from_ros_cam = None
             if cam in cam_tfs:
                 cam_pos_w, r_world_from_ros_cam = cam_tfs[cam]
                 if human_pos is not None:
                     p_ros = r_world_from_ros_cam.T @ (human_pos - cam_pos_w)
                     target_pelvis_cv = R_ROS_FROM_CV.T @ p_ros
+                if robot_pos_world is not None:
+                    r_ros = r_world_from_ros_cam.T @ (robot_pos_world - cam_pos_w)
+                    robot_pelvis_cv = R_ROS_FROM_CV.T @ r_ros
 
             person_idx = self._person_selector.select(
                 boxes=det.boxes,
                 joints3d_cv=det.joints3d,
                 camera_name=cam,
                 target_pelvis_cv_m=target_pelvis_cv,
+                robot_pelvis_cv_m=robot_pelvis_cv,
+                robot_exclusion_radius_m=self.robot_exclusion_radius_m,
             )
             if person_idx is None:
                 continue

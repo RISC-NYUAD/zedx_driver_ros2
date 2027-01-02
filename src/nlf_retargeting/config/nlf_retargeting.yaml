@@ -6,6 +6,10 @@ nlf_retargeting_node:
     joint_command_topic: "/human/upper_body_targets"
     human_pose_topic: "/human/pose"
     world_frame: "fusion_world"
+    # TF-based robot self-filtering (tight ray radius so close CBF humans stay tracked).
+    robot_pelvis_frame: "pelvis"
+    robot_exclusion_radius_m: 0.32
+    robot_tf_timeout_sec: 1.0
 
     # NLF TorchScript model with built-in multi-person detector + smplfitter.
     model_path: "/opt/nlf/models/nlf_l_multi_0.3.2.patch6.torchscript"

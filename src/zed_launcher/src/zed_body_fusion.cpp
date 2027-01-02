@@ -409,6 +409,12 @@ ZedBodyFusionNode::ZedBodyFusionNode(const rclcpp::NodeOptions &options,
   }
   static_tf_broadcaster_ =
       std::make_unique<tf2_ros::StaticTransformBroadcaster>(this);
+  if (!robot_pelvis_frame_.empty() && robot_exclusion_radius_m_ > 0.0) {
+    tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
+    // Attach to this node's executor so TF callbacks shut down cleanly with it.
+    tf_listener_ =
+        std::make_unique<tf2_ros::TransformListener>(*tf_buffer_, this, false);
+  }
 
   resolveCameraSerials();
   if (fusion_config_path_.empty()) {
@@ -574,6 +580,12 @@ void ZedBodyFusionNode::loadParameters() {
       "camera_body_fallback_consensus_distance_m", 0.5);
   fused_body_max_jump_m_ =
       declare_parameter<double>("fused_body_max_jump_m", 0.5);
+  robot_pelvis_frame_ =
+      declare_parameter<std::string>("robot_pelvis_frame", "pelvis");
+  robot_exclusion_radius_m_ =
+      declare_parameter<double>("robot_exclusion_radius_m", 0.35);
+  robot_tf_timeout_sec_ =
+      declare_parameter<double>("robot_tf_timeout_sec", 1.0);
 
   single_body_enabled_ = declare_parameter<bool>("single_body_enabled", true);
   publish_overlay_images_ =
@@ -667,6 +679,15 @@ void ZedBodyFusionNode::loadParameters() {
       single_body_bridge_max_speed_mps_ < 0.0) {
     throw std::runtime_error(
         "single_body_bridge_max_speed_mps must be finite and non-negative");
+  }
+  if (!std::isfinite(robot_exclusion_radius_m_) ||
+      robot_exclusion_radius_m_ < 0.0) {
+    throw std::runtime_error(
+        "robot_exclusion_radius_m must be finite and non-negative");
+  }
+  if (!std::isfinite(robot_tf_timeout_sec_) || robot_tf_timeout_sec_ < 0.0) {
+    throw std::runtime_error(
+        "robot_tf_timeout_sec must be finite and non-negative");
   }
   if (single_body_enabled_ && camera_body_fallback_enabled_) {
     if (camera_body_fallback_minimum_cameras_ <= 0 ||
@@ -1676,6 +1697,7 @@ void ZedBodyFusionNode::processFusion() {
   if (isStopRequested() || !rclcpp::ok()) {
     return;
   }
+  refreshRobotPelvisPosition();
   per_camera_bodies_retrieved_this_cycle_ = false;
   geometry_msgs::msg::PoseArray poses_msg;
   auto message =
@@ -1962,6 +1984,35 @@ void ZedBodyFusionNode::publishDiagnostics() {
   }
 }
 
+void ZedBodyFusionNode::refreshRobotPelvisPosition() {
+  robot_pelvis_world_.reset();
+  if (!tf_buffer_ || robot_pelvis_frame_.empty() ||
+      robot_exclusion_radius_m_ <= 0.0) {
+    return;
+  }
+  try {
+    const auto tf = tf_buffer_->lookupTransform(
+        publish_frame_id_, robot_pelvis_frame_, tf2::TimePointZero);
+    const bool is_static =
+        tf.header.stamp.sec == 0 && tf.header.stamp.nanosec == 0;
+    if (!is_static && robot_tf_timeout_sec_ > 0.0) {
+      const double age_sec =
+          (now() - rclcpp::Time(tf.header.stamp, get_clock()->get_clock_type()))
+              .seconds();
+      if (!std::isfinite(age_sec) || age_sec > robot_tf_timeout_sec_ ||
+          age_sec < -0.5) {
+        return;
+      }
+    }
+    const auto &t = tf.transform.translation;
+    if (std::isfinite(t.x) && std::isfinite(t.y) && std::isfinite(t.z)) {
+      robot_pelvis_world_ = std::array<double, 3>{t.x, t.y, t.z};
+    }
+  } catch (const tf2::TransformException &) {
+    // Fail open when robot TF is absent (e.g. standalone camera test without Vicon).
+  }
+}
+
 bool ZedBodyFusionNode::bodyPassesConfidence(const sl::BodyData &body) const {
   return body.confidence >= static_cast<float>(confidence_threshold_);
 }
@@ -1988,6 +2039,12 @@ int ZedBodyFusionNode::validKeypointCount(const sl::BodyData &body) const {
 
 bool ZedBodyFusionNode::bodyPassesRosFilter(const sl::BodyData &body) const {
   if (!bodyPassesConfidence(body)) {
+    return false;
+  }
+  if (robot_pelvis_world_ &&
+      isInsideRobotExclusionCylinder(
+          {body.position.x, body.position.y, body.position.z},
+          *robot_pelvis_world_, robot_exclusion_radius_m_)) {
     return false;
   }
   if (fusion_minimum_allowed_keypoints_ <= 0) {
@@ -2413,6 +2470,7 @@ void ZedBodyFusionNode::shutdown() {
   if (diagnostics_timer_) {
     diagnostics_timer_->cancel();
   }
+  tf_listener_.reset();
 
   for (auto &worker : workers_) {
     worker->running = false;

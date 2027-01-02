@@ -45,4 +45,20 @@ TEST(BodyTrackingUtils, TrackingDisabledAlsoAcceptsOffMeasurements) {
       sl::OBJECT_TRACKING_STATE::TERMINATE, false));
 }
 
+TEST(BodyTrackingUtils, RobotExclusionRejectsG1WithoutBlockingCloseHuman) {
+  const std::array<double, 3> robot{1.0, 2.0, 0.78};
+
+  // Stereo detection right on the G1 (even with 20 cm noise) is excluded.
+  EXPECT_TRUE(zed_launcher::isInsideRobotExclusionCylinder(
+      {1.15, 2.10, 0.90}, robot, 0.35));
+  // Close human approaching for CBF testing (~0.45 m pelvis-to-pelvis) is kept.
+  EXPECT_FALSE(zed_launcher::isInsideRobotExclusionCylinder(
+      {1.45, 2.00, 0.95}, robot, 0.35));
+  // Disabled (radius == 0) or vertically outside robot height is kept.
+  EXPECT_FALSE(zed_launcher::isInsideRobotExclusionCylinder(
+      {1.00, 2.00, 0.80}, robot, 0.0));
+  EXPECT_FALSE(zed_launcher::isInsideRobotExclusionCylinder(
+      {1.00, 2.00, 1.50}, robot, 0.35));
+}
+
 } // namespace

@@ -29,7 +29,9 @@
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <tf2_ros/buffer.h>
 #include <tf2_ros/static_transform_broadcaster.h>
+#include <tf2_ros/transform_listener.h>
 #include <zed_msgs/msg/objects_stamped.hpp>
 
 namespace zed_launcher {
@@ -179,6 +181,8 @@ private:
 
   void recordFusedMessage(bool nonempty);
 
+  void refreshRobotPelvisPosition();
+
   bool bodyPassesConfidence(const sl::BodyData &body) const;
 
   int validKeypointCount(const sl::BodyData &body) const;
@@ -293,6 +297,14 @@ private:
 
   double fused_body_max_jump_m_ = 0.5;
 
+  std::string robot_pelvis_frame_ = "pelvis";
+
+  double robot_exclusion_radius_m_ = 0.35;
+
+  double robot_tf_timeout_sec_ = 1.0;
+
+  std::optional<std::array<double, 3>> robot_pelvis_world_;
+
   int camera_body_fallback_minimum_cameras_ = 2;
 
   bool single_body_enabled_ = true;
@@ -345,6 +357,10 @@ private:
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
 
   std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_broadcaster_;
+
+  std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
+
+  std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
 
   bool camera_transforms_published_ = false;
 

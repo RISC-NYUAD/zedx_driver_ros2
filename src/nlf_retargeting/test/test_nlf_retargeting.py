@@ -20,6 +20,7 @@ from nlf_retargeting.smpl_to_gmr import (
     R_ROS_FROM_CV,
     SMPL_PARENTS,
     StickyPersonSelector,
+    is_robot_detection_cv,
     smpl_to_gmr_human_data,
 )
 from nlf_retargeting.smoother import CriticallyDampedSmoother, OneEuroJointFilter
@@ -191,6 +192,56 @@ def test_sticky_person_selector_matches_target_pelvis():
     # Target pelvis near person 1 (+1m, 0, 3m) must pick person 1 even though person 0 has higher conf.
     chosen = sel.select(boxes, j3d, "zed_center", target_pelvis_cv_m=np.array([0.95, 0.0, 3.05]))
     assert chosen == 1
+
+
+def test_robot_exclusion_rejects_stretched_g1_but_keeps_close_cbf_human():
+    # G1 actual pelvis at (0, 0, 2.0 m) in camera optical frame.
+    robot_cv = np.array([0.0, 0.0, 2.0], dtype=np.float64)
+
+    def _joints(pelvis_m):
+        j = np.zeros((24, 3), dtype=np.float64)
+        j[:, :] = np.asarray(pelvis_m, dtype=np.float64) * 1000.0
+        j[9, 1] -= 400.0  # spine3 0.4 m up (-Y in OpenCV) so mm-vs-m detection triggers
+        return j
+
+    # 1. NLF detection of G1 itself: ~1.30x deeper along the same camera ray -> rejected.
+    g1_det = _joints([0.02, -0.03, 2.60])
+    assert is_robot_detection_cv(g1_det, robot_cv, ray_radius_m=0.32)
+
+    # 2. Human standing close beside G1 (0.45 m away, testing CBF) -> kept.
+    close_side_human = _joints([0.45, 0.0, 2.00])
+    assert not is_robot_detection_cv(close_side_human, robot_cv, ray_radius_m=0.32)
+
+    # 3. Human standing close in front of G1 (0.35 m closer along same ray) -> kept.
+    close_front_human = _joints([0.0, 0.0, 1.65])
+    assert not is_robot_detection_cv(close_front_human, robot_cv, ray_radius_m=0.32)
+
+    # 4. When only G1 is in frame, StickyPersonSelector returns None (returns to home).
+    sel = StickyPersonSelector(min_confidence=0.35)
+    boxes_only_g1 = np.array([[400, 150, 180, 350, 0.98]], dtype=np.float64)
+    assert sel.select(boxes_only_g1, np.stack([g1_det]), "zed_center", robot_pelvis_cv_m=robot_cv) is None
+
+    # 5. When G1 (higher conf) and close human are both in frame, picks the human.
+    boxes_both = np.array([[400, 150, 180, 350, 0.98], [520, 100, 200, 420, 0.85]], dtype=np.float64)
+    chosen = sel.select(
+        boxes_both,
+        np.stack([g1_det, close_side_human]),
+        "zed_center",
+        robot_pelvis_cv_m=robot_cv,
+    )
+    assert chosen == 1
+
+
+def test_best_camera_selector_avoids_robot_occluded_camera():
+    sel = BestCameraSelector(switch_margin=0.25, switch_hold_sec=0.5)
+    cam_poses = {
+        "cam_north": (np.array([3.0, 0.0, 1.2]), R.from_euler("z", math.pi).as_matrix()),
+        "cam_east": (np.array([0.0, -3.0, 1.2]), R.from_euler("z", math.pi / 2).as_matrix()),
+    }
+    human_pos = np.array([0.0, 0.0, 0.9])
+    # Robot stands directly between cam_north and the human -> should prefer unobstructed cam_east.
+    robot_pos = np.array([1.2, 0.0, 0.8])
+    assert sel.select(["cam_north", "cam_east"], 0.0, human_pos, 0.0, cam_poses, robot_pos) == "cam_east"
 
 
 def test_smoother_and_one_euro_obey_velocity_accel_and_limits():

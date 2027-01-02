@@ -176,6 +176,52 @@ def estimate_human_height_m(joints3d_cv: np.ndarray, default_m: float = 1.72) ->
     return float(np.clip(est, 1.35, 2.10))
 
 
+def is_robot_detection_cv(
+    joints3d_cv: np.ndarray,
+    robot_pelvis_cv_m: np.ndarray,
+    ray_radius_m: float = 0.32,
+    front_margin_m: float = 0.25,
+    max_depth_scale: float = 1.48,
+    depth_margin_m: float = 0.25,
+) -> bool:
+    """Return True if an NLF detection aligns with the humanoid in camera optical frame.
+
+    Uses ray-to-pelvis distance rather than raw 3D Euclidean distance because NLF
+    assumes adult human height (~1.72 m) while G1 is ~1.32 m, which stretches a
+    monocular G1 detection ~25-30% deeper along the same camera ray.
+    """
+    if ray_radius_m <= 0.0:
+        return False
+    robot_p = np.asarray(robot_pelvis_cv_m, dtype=np.float64).reshape(3)
+    if not np.all(np.isfinite(robot_p)) or robot_p[2] <= 0.2:
+        return False
+
+    joints = np.asarray(joints3d_cv, dtype=np.float64).reshape(-1, 3)
+    if joints.shape[0] < 10 or not np.all(np.isfinite(joints[0])):
+        return False
+    torso_len = float(np.linalg.norm(joints[9] - joints[0]))
+    scale = 1e-3 if torso_len > 10.0 else 1.0
+    pel_m = joints[0] * scale
+    if pel_m[2] <= 0.2:
+        return False
+
+    # Keep humans standing in front of the robot (close CBF tests) or far behind it.
+    if pel_m[2] < robot_p[2] - front_margin_m:
+        return False
+    if pel_m[2] > robot_p[2] * max_depth_scale + depth_margin_m:
+        return False
+
+    ray_norm = float(np.linalg.norm(pel_m))
+    if ray_norm <= 1e-6:
+        return False
+    ray_dir = pel_m / ray_norm
+    proj = float(np.dot(robot_p, ray_dir))
+    if proj <= 0.0:
+        return False
+    d_perp = float(np.linalg.norm(robot_p - proj * ray_dir))
+    return d_perp <= ray_radius_m
+
+
 class StickyPersonSelector:
     """Selects one consistent person from multi-person NLF detections."""
 
@@ -199,6 +245,8 @@ class StickyPersonSelector:
         joints3d_cv: np.ndarray,
         camera_name: str,
         target_pelvis_cv_m: Optional[np.ndarray] = None,
+        robot_pelvis_cv_m: Optional[np.ndarray] = None,
+        robot_exclusion_radius_m: float = 0.32,
     ) -> Optional[int]:
         """Return index of best person detection, or None if none pass threshold."""
         if boxes is None or len(boxes) == 0 or joints3d_cv is None or len(joints3d_cv) == 0:
@@ -214,6 +262,12 @@ class StickyPersonSelector:
             if conf < self.min_confidence:
                 continue
             if not np.all(np.isfinite(joints_arr[idx, :22])):
+                continue
+            if robot_pelvis_cv_m is not None and is_robot_detection_cv(
+                joints_arr[idx],
+                robot_pelvis_cv_m,
+                ray_radius_m=robot_exclusion_radius_m,
+            ):
                 continue
             valid.append((idx, conf))
         if not valid:
@@ -299,6 +353,7 @@ class BestCameraSelector:
         human_pos_world: Optional[np.ndarray] = None,
         human_yaw_world: Optional[float] = None,
         camera_poses_world: Optional[Mapping[str, Tuple[np.ndarray, np.ndarray]]] = None,
+        robot_pos_world: Optional[np.ndarray] = None,
     ) -> Optional[str]:
         """Choose which active camera to run NLF on.
 
@@ -351,9 +406,21 @@ class BestCameraSelector:
                 in_fov_score = float(np.dot(cam_fwd, -dir_h_to_c))
                 # Strongly penalize cameras that aren't even pointed toward the human.
                 if in_fov_score < 0.35:
-                    scores[cam] = -2.0 + in_fov_score
+                    score = -2.0 + in_fov_score
                 else:
-                    scores[cam] = 0.65 * facing_score + 0.35 * in_fov_score
+                    score = 0.65 * facing_score + 0.35 * in_fov_score
+                # Down-rank a camera if the humanoid stands on the line of sight to the human.
+                if robot_pos_world is not None and np.all(np.isfinite(robot_pos_world)):
+                    v_ch = human_pos_world - cam_pos
+                    dist_ch = float(np.linalg.norm(v_ch))
+                    if dist_ch > 0.3:
+                        u_ch = v_ch / dist_ch
+                        v_cr = robot_pos_world - cam_pos
+                        t_proj = float(np.dot(v_cr, u_ch))
+                        if 0.2 < t_proj < dist_ch - 0.15:
+                            if float(np.linalg.norm(v_cr - t_proj * u_ch)) < 0.45:
+                                score -= 0.75
+                scores[cam] = score
 
         if scores:
             best_cam = max(scores, key=scores.__getitem__)
